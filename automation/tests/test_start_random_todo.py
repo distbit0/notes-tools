@@ -30,9 +30,15 @@ def live_snapshot() -> dict:
         pytest.skip(f"Herdr is unavailable: {exc}")
 
 
-def test_live_inbox_parser_only_returns_top_level_inbox_items() -> None:
+def test_live_inbox_parser_respects_the_explicit_todo_boundary() -> None:
     inbox_text = DEFAULT_INBOX.read_text(encoding="utf-8")
     inbox_lines = inbox_text.splitlines()
+    if not any(line.strip() == TODO_SECTION_MARKER for line in inbox_lines):
+        with pytest.raises(RuntimeError) as error:
+            load_todos(DEFAULT_INBOX)
+        assert str(error.value) == f"inbox-index.md has no {TODO_SECTION_MARKER} marker"
+        return
+
     inbox_heading = next(
         index
         for index, line in enumerate(inbox_lines)
@@ -67,6 +73,14 @@ def test_inbox_parser_uses_stable_marker_instead_of_heading_text() -> None:
 def test_annotation_round_trip_uses_a_live_codex_session(
     tmp_path: Path,
 ) -> None:
+    copied_inbox = tmp_path / "inbox-index.md"
+    shutil.copyfile(DEFAULT_INBOX, copied_inbox)
+    if not any(
+        line.strip() == TODO_SECTION_MARKER
+        for line in copied_inbox.read_text(encoding="utf-8").splitlines()
+    ):
+        pytest.skip("the live inbox has no scheduled todo boundary")
+
     snapshot = live_snapshot()
     active_session_ids = [
         str(pane["agent_session"]["value"])
@@ -77,8 +91,6 @@ def test_annotation_round_trip_uses_a_live_codex_session(
     if not active_session_ids:
         pytest.skip("Herdr has no live Codex sessions")
 
-    copied_inbox = tmp_path / "inbox-index.md"
-    shutil.copyfile(DEFAULT_INBOX, copied_inbox)
     selected_todo = next(
         (todo for todo in load_todos(copied_inbox) if todo.session_id is None),
         None,
