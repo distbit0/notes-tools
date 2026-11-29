@@ -66,6 +66,7 @@ AUDIO_TRANSCRIPTS_DIR = os.path.join(LOG_DIR, "audio_transcripts")
 # chunks silently lost the second half of every busy stretch.
 TRANSCRIPTION_CHUNK_SECONDS = 300
 TRANSCRIPTION_MAX_OUTPUT_TOKENS = 2000
+GIST_BLOCK_TAG = "#block"
 TRUNCATED_CHUNK_MARKER = (
     "[transcription stopped at the model's output limit; "
     "the rest of this chunk's speech is missing]"
@@ -591,13 +592,14 @@ def transcript_inbox_text(transcript, mp3File, config):
         return transcript
 
     # The inbox is shared to a gist and read whole by agents, and a long recording
-    # may hold other people's speech, so only a link goes there.
+    # may hold other people's speech, so only a link goes there. syncToGist also
+    # publishes every note a shared note links to, so the note opts out with #block.
     recording_date = datetime.date.fromtimestamp(os.path.getmtime(mp3File)).isoformat()
     recording_name = "-".join(Path(mp3File).stem.lower().split())
     note_path = Path(config["tempNotesPath"]).with_name(
         f"voice-transcript-{recording_date}-{recording_name}.md"
     )
-    note_path.write_text(transcript + "\n")
+    note_path.write_text(f"{GIST_BLOCK_TAG}\n\n{transcript}\n")
     return f"voice transcript: [[{note_path.stem}]]"
 
 

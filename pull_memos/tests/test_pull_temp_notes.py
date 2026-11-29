@@ -1152,7 +1152,9 @@ def test_save_notes_from_mp3s_keeps_long_transcripts_out_of_the_inbox(
     assert text_to_add == expected_inbox_text
     note_paths = list(tmp_path.glob("voice-transcript-*.md"))
     if max_inbox_chars == 5:
-        assert [path.read_text() for path in note_paths] == ["text of chunk-00000\n"]
+        assert [path.read_text() for path in note_paths] == [
+            "#block\n\ntext of chunk-00000\n"
+        ]
     else:
         assert note_paths == []
 
