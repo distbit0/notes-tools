@@ -22,7 +22,7 @@
 - Transcripts over `maxInboxTranscriptChars` go to their own `voice-transcript-*.md` note with only a link in the inbox. `inbox-index` is `#share`d to a gist and read whole by agents, and a long recording may hold other people's speech, so no preview goes there either.
 - The split chunks are kept in `logs/audio_transcripts/<file hash>/chunks/` until the text is saved, so a retry never re-encodes the recording. Re-splitting about 1 GB of stuck recordings every 3 minutes while uploads failed kept the laptop hot for hours with the lid closed. The cost is disk space for the chunks of unfinished recordings.
 - A rejected API key or an unreachable OpenAI stops the audio batch, since every remaining file would fail the same way after its own slow split. Audio runs before Keep, so this also stops a bad key or a dropped network from delaying note capture.
-- `gpt-4o-transcribe` shuts down on 2027-02-26; `gpt-transcribe` replaces it. The model was not switched because the key could not test it.
+- `gpt-4o-transcribe` shuts down on 2027-02-26; `gpt-transcribe` replaces it at $0.0045 rather than $0.006 a minute. The user chose to clear the November 2026 backlog on `gpt-4o-transcribe`, so the switch is still due. `gpt-transcribe` returns JSON by default and its docs do not confirm `response_format="text"`, so read `.text` and test one memo when switching.
 
 ## Capture routing
 
