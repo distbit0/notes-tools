@@ -1,6 +1,10 @@
 from __future__ import annotations
 
+import base64
+import functools
+import json
 import re
+import struct
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import unquote
@@ -24,6 +28,14 @@ from social_notif_common import (
 
 X_BOOTSTRAP_URL = "https://x.com/notifications"
 X_API_BASE_URL = "https://x.com/i/api"
+# Captured from x.com/i/chat network traffic (2026-11-29). X Chat's encrypted
+# messages never appear in the legacy DM inbox, so this persisted query is the
+# only source for them; if X retires it, the X Chat collector fails visibly.
+X_CHAT_INBOX_QUERY_PATH = "/graphql/CXJ0arxEfWa5ey3fpUd0zQ/GetInitialXChatPageQuery"
+X_CHAT_MESSAGE_PULL_VERSION = 1788882958
+X_CHAT_INBOX_CONVERSATION_LIMIT = 20
+X_CHAT_EVENTS_PER_CONVERSATION = 10
+X_CHAT_ENCRYPTED_TEXT = "[encrypted X Chat message; open X to read it]"
 X_MENTION_ELEMENTS = {
     "user_replied_to_your_tweet": "reply",
     "user_mentioned_you": "mention",
@@ -186,6 +198,28 @@ class XClient:
             },
             referer="https://x.com/messages",
         )
+
+    def fetch_chat_inbox(self) -> dict[str, Any]:
+        variables = {
+            "query_settings": {
+                "conversation_event_limit": X_CHAT_EVENTS_PER_CONVERSATION,
+                "inbox_conversation_event_limit": X_CHAT_EVENTS_PER_CONVERSATION,
+                "inbox_conversation_limit": X_CHAT_INBOX_CONVERSATION_LIMIT,
+                "user_event_limit": 50,
+            },
+            "message_pull_version": X_CHAT_MESSAGE_PULL_VERSION,
+        }
+        return self.get_json(
+            X_CHAT_INBOX_QUERY_PATH,
+            params={"variables": json.dumps(variables)},
+            referer="https://x.com/i/chat",
+        )
+
+
+@functools.cache
+def brave_x_client() -> XClient:
+    # One bootstrap per run serves both the legacy and X Chat collectors.
+    return XClient.from_brave()
 
 
 def x_mentions_unread_sort_index(payload: dict[str, Any]) -> int:
@@ -470,5 +504,213 @@ def collect_x_dms(
 def collect_x_notifications(
     state: dict[str, dict[str, ItemCursor]],
 ) -> list[SocialNotification]:
-    client = XClient.from_brave()
+    client = brave_x_client()
     return collect_x_mentions(client, state) + collect_x_dms(client, state)
+
+
+THRIFT_STOP = 0
+THRIFT_FIXED_WIDTHS = {2: "?", 3: "b", 4: ">d", 6: ">h", 8: ">i", 10: ">q"}
+THRIFT_STRING, THRIFT_STRUCT, THRIFT_MAP, THRIFT_SET, THRIFT_LIST = 11, 12, 13, 14, 15
+
+
+def thrift_value(field_type: int, buffer: bytes, index: int) -> tuple[Any, int]:
+    if field_type in THRIFT_FIXED_WIDTHS:
+        value_format = THRIFT_FIXED_WIDTHS[field_type]
+        return struct.unpack_from(value_format, buffer, index)[0], index + struct.calcsize(
+            value_format
+        )
+    if field_type == THRIFT_STRING:
+        (length,) = struct.unpack_from(">i", buffer, index)
+        index += 4
+        return buffer[index : index + length], index + length
+    if field_type == THRIFT_STRUCT:
+        return thrift_struct(buffer, index)
+    if field_type in (THRIFT_LIST, THRIFT_SET):
+        element_type, count = struct.unpack_from(">bi", buffer, index)
+        index += 5
+        values = []
+        for _ in range(count):
+            value, index = thrift_value(element_type, buffer, index)
+            values.append(value)
+        return values, index
+    if field_type == THRIFT_MAP:
+        key_type, value_type, count = struct.unpack_from(">bbi", buffer, index)
+        index += 6
+        pairs = []
+        for _ in range(count):
+            key, index = thrift_value(key_type, buffer, index)
+            value, index = thrift_value(value_type, buffer, index)
+            pairs.append((key, value))
+        return pairs, index
+    raise RuntimeError(f"Unsupported Thrift field type {field_type}")
+
+
+def thrift_struct(buffer: bytes, index: int = 0) -> tuple[dict[int, Any], int]:
+    fields: dict[int, Any] = {}
+    while True:
+        field_type = buffer[index]
+        index += 1
+        if field_type == THRIFT_STOP:
+            return fields, index
+        (field_id,) = struct.unpack_from(">h", buffer, index)
+        fields[field_id], index = thrift_value(field_type, buffer, index + 2)
+
+
+@dataclass(frozen=True)
+class XChatEvent:
+    """Plaintext envelope of an X Chat message event (Thrift binary protocol)."""
+
+    sequence_id: int
+    sender_id: str
+    conversation_id: str
+    created_at_ms: int
+    detail: dict[int, Any]
+
+    # Event fields: 1 sequence id, 3 sender id, 4 conversation id, 6 created-at
+    # milliseconds, 7 a union whose field 1 is a message and field 12 a read
+    # marker. Message field 102 flags end-to-end encrypted contents.
+    @classmethod
+    def decode(cls, encoded_event: str) -> "XChatEvent":
+        fields, _end = thrift_struct(base64.b64decode(encoded_event))
+        try:
+            return cls(
+                sequence_id=int(fields[1]),
+                sender_id=fields[3].decode("ascii"),
+                conversation_id=fields[4].decode("ascii"),
+                created_at_ms=int(fields[6]),
+                detail=fields[7],
+            )
+        except (KeyError, ValueError, AttributeError) as exc:
+            raise RuntimeError("Unrecognised X Chat event layout") from exc
+
+    @property
+    def is_encrypted_message(self) -> bool:
+        message = self.detail.get(1)
+        return isinstance(message, dict) and message.get(102) is True
+
+    @property
+    def read_through_sequence_id(self) -> int | None:
+        read_marker = self.detail.get(12)
+        if not isinstance(read_marker, dict) or 1 not in read_marker:
+            return None
+        return int(read_marker[1])
+
+
+def x_chat_user_names(conversation_detail: dict[str, Any]) -> dict[str, str]:
+    names: dict[str, str] = {}
+    for key in ("participants_results", "group_members_results"):
+        for participant in conversation_detail.get(key) or []:
+            result = participant.get("result") if isinstance(participant, dict) else None
+            core = result.get("core") if isinstance(result, dict) else None
+            if isinstance(core, dict) and isinstance(result.get("rest_id"), str):
+                name = core.get("name") or core.get("screen_name")
+                if isinstance(name, str) and name.strip():
+                    names[result["rest_id"]] = name.strip()
+    return names
+
+
+def x_chat_conversation_key(conversation_id: str) -> str:
+    # X Chat joins one-to-one participant ids with ":"; the legacy inbox and
+    # the x.com/i/chat URL use "-", so both collectors share one inbox line.
+    return conversation_id.replace(":", "-")
+
+
+def legacy_dm_message_ids(payload: dict[str, Any]) -> set[str]:
+    entries = (payload.get("inbox_initial_state") or {}).get("entries")
+    if not isinstance(entries, list):
+        raise RuntimeError("X DM response missing entries")
+    return {
+        str(entry["message"]["id"])
+        for entry in entries
+        if isinstance(entry, dict) and isinstance(entry.get("message"), dict)
+    }
+
+
+def collect_x_chat_conversation(
+    item: dict[str, Any],
+    self_user_id: str,
+    state: dict[str, dict[str, ItemCursor]],
+    legacy_message_ids: set[str],
+) -> list[SocialNotification]:
+    detail = item.get("conversation_detail")
+    if not isinstance(detail, dict):
+        raise RuntimeError("X Chat inbox item is missing conversation_detail")
+    conversation_id = require_non_empty_string(
+        detail.get("conversation_id"), field_name="X Chat conversation id"
+    )
+    if detail.get("is_muted") is True:
+        return []
+
+    read_through = 0
+    for read_event in item.get("latest_read_events_per_participant") or []:
+        reader = (read_event.get("participant_id_results") or {}).get("rest_id")
+        if reader != self_user_id:
+            continue
+        marker = XChatEvent.decode(
+            require_non_empty_string(
+                read_event.get("latest_mark_conversation_read_event"),
+                field_name="X Chat read event",
+            )
+        ).read_through_sequence_id
+        if marker is not None:
+            read_through = marker
+
+    names = x_chat_user_names(detail)
+    is_group = conversation_id.startswith("g")
+    other_names = [name for user_id, name in names.items() if user_id != self_user_id]
+    conversation_name = ", ".join(other_names) if is_group and other_names else None
+    conversation_key = x_chat_conversation_key(conversation_id)
+    previous_cursor = state["x_chat"].get(conversation_key)
+
+    events = sorted(
+        (XChatEvent.decode(encoded) for encoded in item.get("latest_message_events") or []),
+        key=lambda event: (event.created_at_ms, event.sequence_id),
+    )
+    notifications: list[SocialNotification] = []
+    for event in events:
+        # X mirrors many messages into the legacy inbox under the same id, where
+        # collect_x_dms reports them with readable text; only the rest are new here.
+        if not event.is_encrypted_message or event.sender_id == self_user_id:
+            continue
+        if str(event.sequence_id) in legacy_message_ids:
+            continue
+        cursor = ItemCursor(conversation_key, event.created_at_ms, str(event.sequence_id))
+        update_state_cursor(state, "x_chat", cursor)
+        if not is_newer_than_cursor(cursor, previous_cursor):
+            continue
+        if event.sequence_id <= read_through:
+            continue
+        notifications.append(
+            SocialNotification(
+                source="X",
+                kind="dm",
+                label=format_notification_label(
+                    sender_name=names.get(event.sender_id, f"user {event.sender_id}"),
+                    raw_text=X_CHAT_ENCRYPTED_TEXT,
+                    conversation_name=conversation_name,
+                ),
+                url=f"https://x.com/i/chat/{conversation_key}",
+                cursor=cursor,
+                conversation_id=conversation_key,
+            )
+        )
+    return notifications
+
+
+def collect_x_chat_notifications(
+    state: dict[str, dict[str, ItemCursor]],
+) -> list[SocialNotification]:
+    client = brave_x_client()
+    payload = client.fetch_chat_inbox()
+    page = (payload.get("data") or {}).get("get_initial_chat_page")
+    if not isinstance(page, dict) or not isinstance(page.get("items"), list):
+        raise RuntimeError("X Chat inbox response is missing its items")
+    legacy_message_ids = legacy_dm_message_ids(client.fetch_dm_inbox())
+    notifications: list[SocialNotification] = []
+    for item in page["items"]:
+        notifications.extend(
+            collect_x_chat_conversation(
+                item, client.self_user_id, state, legacy_message_ids
+            )
+        )
+    return notifications

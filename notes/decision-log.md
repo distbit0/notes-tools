@@ -47,6 +47,12 @@
 - signal-cli has no command that reports group mute state. The importer reads `mutedUntilTimestamp` (field 6 of the synced GroupV2Record) from signal-cli's local `account.db` read-only, and fails loudly when a group has no storage record. A signal-cli upgrade that changes this storage breaks group classification visibly, never silently.
 - Signal entries carry no URL: there is no web client, and `signal.me` links would put phone numbers in the notes and their gists.
 
+## X Chat encrypted DMs need their own collector
+
+- By November 2026, X's Direct Messages link opens X Chat, and many of its end-to-end encrypted messages never reach the legacy `dm/inbox_initial_state.json` inbox. For example, a contact's 27 Nov messages were visible only in X Chat. X mirrors many others into the legacy inbox under the same message id, with readable text.
+- The X Chat collector reads `GetInitialXChatPageQuery` and decodes only the plaintext Thrift envelope of each event (sequence id, sender, conversation, time). Message text is encrypted with keys only X's client holds, so the inbox line says the message is encrypted and links to `https://x.com/i/chat/<conversation>`. It reports only encrypted messages that are absent from the legacy inbox, are newer than the user's own read marker, and are in unmuted conversations. Collector ids use the legacy `-` separator, so both collectors share one inbox line per conversation.
+- The persisted-query id and `message_pull_version` were copied from x.com traffic. X Chat runs as a separate social collector, so a retired query fails loudly without blocking X mentions or legacy DMs.
+
 ## ChatGPT archive is an append-only message ledger
 
 - Sync only active conversations updated since the configured cutoff. The local state records seen message IDs, so deleting an exported Markdown file does not cause old messages to be reconstructed.

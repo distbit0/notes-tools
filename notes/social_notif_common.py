@@ -22,6 +22,7 @@ USER_AGENT = (
 STATE_BUCKETS = (
     "x_reply",
     "x_dm",
+    "x_chat",
     "lesswrong_notification",
     "lesswrong_dm",
     "ethresearch_notification",

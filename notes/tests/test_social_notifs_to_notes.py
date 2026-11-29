@@ -112,6 +112,9 @@ def test_failed_collector_preserves_cursor_for_retry(monkeypatch) -> None:
 
     # The other sources returned no notifications in the captured failed run.
     monkeypatch.setattr(
+        social_notifs_to_notes, "collect_x_chat_notifications", Mock(return_value=[])
+    )
+    monkeypatch.setattr(
         social_notifs_to_notes, "collect_lesswrong_all", Mock(return_value=[])
     )
     monkeypatch.setattr(
@@ -303,3 +306,124 @@ def test_configure_logger_omits_captured_local_values(tmp_path, capsys) -> None:
     output = capsys.readouterr().out
     assert "captured X collection failure" in output
     assert captured_response_body not in output
+
+
+X_SELF_ID = "100"
+X_CONTACT_ID = "200"
+X_CHAT_CONVERSATION_ID = f"{X_CONTACT_ID}:{X_SELF_ID}"
+
+
+def thrift_field(field_type: int, field_id: int, payload: bytes) -> bytes:
+    return bytes([field_type]) + field_id.to_bytes(2, "big") + payload
+
+
+def thrift_string(field_id: int, value: str | bytes) -> bytes:
+    raw = value.encode() if isinstance(value, str) else value
+    return thrift_field(11, field_id, len(raw).to_bytes(4, "big") + raw)
+
+
+def thrift_struct(field_id: int, *fields: bytes) -> bytes:
+    return thrift_field(12, field_id, b"".join(fields) + b"\x00")
+
+
+def x_chat_event(sequence_id: int, sender_id: str, created_at_ms: int, detail: bytes) -> str:
+    import base64
+
+    encoded = (
+        thrift_string(1, str(sequence_id))
+        + thrift_string(3, sender_id)
+        + thrift_string(4, X_CHAT_CONVERSATION_ID)
+        + thrift_string(6, str(created_at_ms))
+        + thrift_struct(7, detail)
+        + b"\x00"
+    )
+    return base64.b64encode(encoded).decode()
+
+
+def x_chat_message(sequence_id: int, sender_id: str, *, encrypted: bool = True) -> str:
+    message = thrift_struct(
+        1,
+        thrift_string(100, b"\x8f\x01ciphertext"),
+        thrift_field(2, 102, bytes([encrypted])),
+    )
+    return x_chat_event(sequence_id, sender_id, sequence_id * 10, message)
+
+
+def x_chat_read_marker(read_through_sequence_id: int) -> str:
+    marker = thrift_struct(12, thrift_string(1, str(read_through_sequence_id)))
+    return x_chat_event(read_through_sequence_id + 1, X_SELF_ID, 1, marker)
+
+
+def x_chat_item(events: list[str], read_through: int, *, muted: bool = False) -> dict:
+    return {
+        "conversation_detail": {
+            "conversation_id": X_CHAT_CONVERSATION_ID,
+            "is_muted": muted,
+            "participants_results": [
+                {"result": {"rest_id": X_CONTACT_ID, "core": {"name": "Contact"}}}
+            ],
+        },
+        "latest_message_events": events,
+        "latest_read_events_per_participant": [
+            {
+                "participant_id_results": {"rest_id": X_SELF_ID},
+                "latest_mark_conversation_read_event": x_chat_read_marker(read_through),
+            }
+        ],
+    }
+
+
+def test_x_chat_event_decodes_plaintext_envelope() -> None:
+    event = x_social_notifs.XChatEvent.decode(x_chat_message(7, X_CONTACT_ID))
+
+    assert (event.sequence_id, event.sender_id, event.conversation_id) == (
+        7,
+        X_CONTACT_ID,
+        X_CHAT_CONVERSATION_ID,
+    )
+    assert event.created_at_ms == 70
+    assert event.is_encrypted_message
+
+
+def test_x_chat_reports_only_unread_encrypted_messages_missing_from_legacy() -> None:
+    state = social_notif_common.empty_state()
+    item = x_chat_item(
+        [
+            x_chat_message(10, X_CONTACT_ID),  # already read
+            x_chat_message(20, X_SELF_ID),  # sent by the user
+            x_chat_message(30, X_CONTACT_ID, encrypted=False),  # legacy DM
+            x_chat_message(40, X_CONTACT_ID),  # mirrored into the legacy inbox
+            x_chat_message(50, X_CONTACT_ID),  # only visible in X Chat
+        ],
+        read_through=10,
+    )
+
+    notifications = x_social_notifs.collect_x_chat_conversation(
+        item, X_SELF_ID, state, legacy_message_ids={"40"}
+    )
+
+    assert [notification.cursor.item_id for notification in notifications] == ["50"]
+    assert notifications[0].label == (
+        f"Contact: {x_social_notifs.X_CHAT_ENCRYPTED_TEXT}"
+    )
+    assert notifications[0].url == f"https://x.com/i/chat/{X_CONTACT_ID}-{X_SELF_ID}"
+    assert notifications[0].conversation_id == f"{X_CONTACT_ID}-{X_SELF_ID}"
+    assert state["x_chat"][f"{X_CONTACT_ID}-{X_SELF_ID}"].item_id == "50"
+
+    assert (
+        x_social_notifs.collect_x_chat_conversation(
+            item, X_SELF_ID, state, legacy_message_ids={"40"}
+        )
+        == []
+    )
+
+
+def test_x_chat_skips_muted_conversations() -> None:
+    item = x_chat_item([x_chat_message(50, X_CONTACT_ID)], read_through=0, muted=True)
+
+    assert (
+        x_social_notifs.collect_x_chat_conversation(
+            item, X_SELF_ID, social_notif_common.empty_state(), legacy_message_ids=set()
+        )
+        == []
+    )

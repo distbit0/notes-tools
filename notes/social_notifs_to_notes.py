@@ -22,7 +22,7 @@ from social_notif_common import (
     load_state,
     save_state,
 )
-from x_social_notifs import collect_x_notifications
+from x_social_notifs import collect_x_chat_notifications, collect_x_notifications
 
 
 NOTES_FILE = Path.home() / "notes/inbox-index.md"
@@ -107,6 +107,8 @@ def collect_source_notifications(
 
     collectors = (
         ("X", collect_x_notifications),
+        # Separate so a retired X Chat query cannot block mentions or legacy DMs.
+        ("X Chat", collect_x_chat_notifications),
         ("LessWrong", collect_lesswrong_all),
         ("EthResearch", collect_ethresearch_all),
     )
