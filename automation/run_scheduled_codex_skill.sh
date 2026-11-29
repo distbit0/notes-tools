@@ -17,15 +17,9 @@ readonly SCHEDULED_TODO_KICKOFF_ENABLED=false
 readonly CATCHUP_GRACE_SECONDS=600
 
 scheduled_codex_jobs() {
-  scheduled_codex_job_every_n_days "scheduled-tweet-ideas" "scheduled-tweet-ideas" "exec" "04:00" 3 2
-  scheduled_codex_job_every_n_days "scheduled-resolve-contradictions" "scheduled-resolve-contradictions" "exec" "04:00" 6 1
-  scheduled_codex_job_every_n_days "scheduled-idea-space-search" "scheduled-idea-space-search" "exec" "05:00" 5 1
-  scheduled_codex_job_every_n_days "scheduled-hard-feedback" "scheduled-hard-feedback" "exec" "05:00" 5 3
-  scheduled_codex_job_every_n_days "scheduled-answer-open-questions" "scheduled-answer-open-questions" "exec" "04:00" 6 4
-  scheduled_codex_job_every_n_days "scheduled-security-audit" "scheduled-security-audit" "exec" "11:00" 21 3
-  scheduled_codex_job_every_n_days "scheduled-distill-assistant-chats" "scheduled-distill-assistant-chats" "exec" "16:00" 2 0
-  scheduled_codex_job_every_n_days "scheduled-infolio-relevance" "scheduled-infolio-relevance" "exec" "21:00" 5 1 "" prepare_infolio_relevance_prompt
-  scheduled_error_log_job "scheduled-fix-logged-errors" "scheduled-fix-logged-errors" "exec" "06:00"
+  # Since 2026-11-29 the recurring skill jobs run as Claude Desktop scheduled
+  # tasks; see ~/notes/.agents/skills/claude-scheduled-tasks/SKILL.md. The
+  # scheduled-codex-skills@*.timer slots are disabled.
   if [[ "$SCHEDULED_TODO_KICKOFF_ENABLED" == true ]]; then
     scheduled_todo_kickoff_job "scheduled-todo-kickoff" "execute-todo" "cli" "11:00 16:00 21:00"
   fi
