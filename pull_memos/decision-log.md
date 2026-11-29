@@ -28,3 +28,8 @@
 
 - Leading `qq `, `ff `, and URL-only `ii ` markers route to writing ideas, friend ideas, and Infolio respectively before ordinary inbox handling.
 - Browser text-fragment URLs are discarded. URL-only Lineate work has a persisted finite retry count; exhaustion writes the real raw Keep text to notes and trashes the source instead of looping forever.
+
+## Credentials
+
+- `OPENAI_API_KEY` is not in `pull_memos/.env`. Cron's `BASH_ENV` (`~/.bash_aliases`) sources `~/.bash_api_keys`, which sets it for every cron job, so a replacement key goes there. The `--env-file .env` only supplies the Keep credentials.
+- A working key resumes the whole stuck backlog on the next 3-minute run, so check the backlog's cost before installing one.
