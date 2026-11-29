@@ -9,14 +9,11 @@ import math
 import os
 from pathlib import Path
 import random
-import re
 from typing import Any, Sequence
 from urllib.parse import urlparse
 
 import requests
 
-
-BATCH_DATE_PATTERN = re.compile(r"^## Infolio relevance (\d{4}-\d{2}-\d{2})\s*$", re.MULTILINE)
 
 
 @dataclass(frozen=True)
@@ -159,11 +156,6 @@ def fetch_ranked_articles(
     )
 
 
-def completed_batch_dates(feedback_path: Path) -> set[str]:
-    feedback = feedback_path.read_text(encoding="utf-8")
-    return {match.group(1) for match in BATCH_DATE_PATTERN.finditer(feedback)}
-
-
 def select_articles(
     ranked_articles: Sequence[RankedArticle],
     pool_size: int,
@@ -211,29 +203,12 @@ def parse_args() -> argparse.Namespace:
         default=Path("notes/config.json"),
         help="Notes-tools config file.",
     )
-    parser.add_argument(
-        "--feedback-file",
-        type=Path,
-        required=True,
-        help="Scheduled skill feedback file used to prevent duplicate batches on the same date.",
-    )
     return parser.parse_args()
 
 
 def main() -> None:
     args = parse_args()
     settings = load_settings(args.config)
-    today = datetime.now().astimezone().date().isoformat()
-    if today in completed_batch_dates(args.feedback_file):
-        print(json.dumps({
-            "selected_at": datetime.now().astimezone().isoformat(timespec="seconds"),
-            "view": settings.view_slug,
-            "queue_filter": settings.queue_filter,
-            "candidate_pool_size": 0,
-            "articles": [],
-            "skip_reason": f"An Infolio relevance batch already completed on {today}",
-        }, indent=2))
-        return
     service_role_key = os.environ.get("INFOLIO_SUPABASE_SERVICE_ROLE_KEY", "").strip()
     if not service_role_key:
         raise RuntimeError("INFOLIO_SUPABASE_SERVICE_ROLE_KEY is not configured")
