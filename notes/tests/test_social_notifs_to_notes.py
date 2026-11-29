@@ -29,6 +29,11 @@ CAPTURED_X_INTERNAL_ERROR = (
     '{"errors":[{"message":"Internal error","code":131}]}'
 )
 CAPTURED_X_DM_URL = "https://x.com/i/api/1.1/dm/inbox_initial_state.json"
+# LessWrong's reply to CurrentUserForNotifications without a login cookie,
+# captured 2026-11-30.
+CAPTURED_LESSWRONG_SIGNED_OUT_RESPONSE = (
+    '[\n{"index":0,"result":{"data":{"currentUser":null}}}\n]\n'
+)
 CAPTURED_LESSWRONG_STREAMING_RESPONSE = (
     '[{"index":0,"result":{"data":{"users":{"results":'
     '[{"$ref":"BtbwfsEyeT4P2eqXu"}]}}},"storeDelta":'
@@ -223,6 +228,38 @@ def captured_lesswrong_streaming_response() -> requests.Response:
     response._content = CAPTURED_LESSWRONG_STREAMING_RESPONSE.encode("utf-8")
     response.headers["Content-Type"] = "application/json"
     return response
+
+
+def test_signed_out_lesswrong_asks_for_brave_sign_in(monkeypatch) -> None:
+    response = requests.Response()
+    response.status_code = 200
+    response._content = CAPTURED_LESSWRONG_SIGNED_OUT_RESPONSE.encode("utf-8")
+    response.headers["Content-Type"] = "application/json"
+    session = Mock(spec=requests.Session)
+    session.request.return_value = response
+    notifications = []
+    monkeypatch.setattr(
+        lesswrong_social_notifs,
+        "send_persistent_desktop_notification",
+        lambda **notification: notifications.append(notification),
+    )
+    client = lesswrong_social_notifs.LessWrongClient(
+        session=session,
+        cookie_header="captured_session=captured_value",
+    )
+
+    with pytest.raises(RuntimeError, match="signed out of LessWrong") as raised:
+        client.current_user_id()
+
+    assert "https://www.lesswrong.com" in str(raised.value)
+    assert notifications == [
+        {
+            "app_name": "LessWrong",
+            "summary": "LessWrong sign-in needed in Brave",
+            "category": "lesswrong",
+            "on_click_url": "https://www.lesswrong.com",
+        }
+    ]
 
 
 def test_lesswrong_client_uses_current_streaming_graphql_contract() -> None:

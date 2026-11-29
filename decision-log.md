@@ -1,5 +1,12 @@
 # Decision Log
 
+## LessWrong sign-out needs the user
+
+- Date: 2026-11-30
+- Finding: LessWrong's `loginToken` cookie lasts 10 years and its server-side token 100 years, and the server only deletes the cookie on an explicit logout. A `currentUser: null` reply therefore means Brave was logged out, not that a session expired. Brave stayed logged out from 24 Nov for six days without anyone noticing.
+- Decision: the importer reports that state as a sign-in request naming the site and sends one persistent desktop alert (Dunst stacks the repeats). It does not skip LessWrong or advance its cursor.
+- Constraint: an agent cannot sign in on its own. Brave keeps no LessWrong password, and "Log in with Google" attaches to the account with the same email or else creates a new account. Use it only once the user confirms it is linked.
+
 ## Agent-created notes are identified from session logs
 
 - Date: 2026-11-29

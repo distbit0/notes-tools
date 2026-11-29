@@ -4,9 +4,10 @@ from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urljoin
 
+from loguru import logger
 import requests
 
-from notes_utils import format_notification_label
+from notes_utils import format_notification_label, send_persistent_desktop_notification
 from social_notif_common import (
     ItemCursor,
     SocialNotification,
@@ -122,9 +123,25 @@ class LessWrongClient:
             "CurrentUserForNotifications",
             "query CurrentUserForNotifications { currentUser { _id } }",
         )
+        if "currentUser" in data and data["currentUser"] is None:
+            # The site never expires its login cookie, so this means Brave was
+            # logged out and needs signing in again.
+            try:
+                send_persistent_desktop_notification(
+                    app_name="LessWrong",
+                    summary="LessWrong sign-in needed in Brave",
+                    category="lesswrong",
+                    on_click_url=LESSWRONG_BASE_URL,
+                )
+            except Exception as exc:
+                logger.warning(f"Failed to send LessWrong sign-in notification: {exc}")
+            raise RuntimeError(
+                "Brave's Default profile is signed out of LessWrong; sign in at "
+                f"{LESSWRONG_BASE_URL} in Brave to resume LessWrong notifications"
+            )
         user = data.get("currentUser")
         if not isinstance(user, dict):
-            raise RuntimeError("LessWrong currentUser is missing")
+            raise RuntimeError("LessWrong currentUser has an unexpected shape")
         return require_non_empty_string(user.get("_id"), field_name="LessWrong user id")
 
     def unread_notifications(self, user_id: str) -> list[dict[str, Any]]:

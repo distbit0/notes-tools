@@ -170,7 +170,14 @@ exec /usr/bin/tee "$@"
     assert tee_started_path.read_text(encoding="utf-8").count("\n") == 2
 
 
-def test_hung_message_pull_is_stopped_and_later_pulls_still_run(
+# The real social importer's last line while Brave was signed out of LessWrong.
+SOCIAL_SIGNED_OUT_ERROR = (
+    "RuntimeError: LessWrong: Brave's Default profile is signed out of LessWrong; "
+    "sign in at https://www.lesswrong.com in Brave to resume LessWrong notifications"
+)
+
+
+def test_hung_message_pull_is_stopped_and_failures_are_named_in_error_record(
     tmp_path: Path,
 ) -> None:
     environment = message_pull_environment(tmp_path)
@@ -182,6 +189,10 @@ def test_hung_message_pull_is_stopped_and_later_pulls_still_run(
 if [[ "$*" == *telegram_notifs_to_notes.py* ]]; then
   printf '%s\n' "$$" > "$TEST_HUNG_PID"
   exec /usr/bin/sleep 600
+fi
+if [[ "$*" == *social_notifs_to_notes.py* ]]; then
+  printf '%s\n' "$TEST_SOCIAL_ERROR" >&2
+  exit 1
 fi
 """,
         encoding="utf-8",
@@ -197,6 +208,7 @@ fi
         "SCHEDULED_CODEX_MESSAGE_PULL_TIMEOUT_SECONDS": "1",
         "TEST_FAILURE_LOGGER_CALLS": str(failure_logger_calls_path),
         "TEST_HUNG_PID": str(hung_pid_path),
+        "TEST_SOCIAL_ERROR": SOCIAL_SIGNED_OUT_ERROR,
     }
 
     started = time.monotonic()
@@ -215,10 +227,11 @@ fi
     assert elapsed_seconds < 10
     assert "telegram message pull script timed out after 1s" in result.stdout
     assert "telegram message pull script status=124" in result.stdout
-    for later_label in ("signal", "discord", "social"):
+    for later_label in ("signal", "discord"):
         assert f"{later_label} message pull script status=0" in result.stdout
+    assert "social message pull script status=1" in result.stdout
     assert not Path(f"/proc/{int(hung_pid_path.read_text())}").exists()
     assert failure_logger_calls_path.read_text(encoding="utf-8").splitlines() == [
-        "message-pull-scripts exited with status 124 before it could reliably "
-        "report the failure."
+        "message-pull-scripts failed: telegram (status 124): telegram message "
+        f"pull script timed out after 1s; social (status 1): {SOCIAL_SIGNED_OUT_ERROR}"
     ]

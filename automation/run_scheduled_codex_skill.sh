@@ -82,12 +82,28 @@ desktop_error_count() {
   printf '%s\n' "${count:-0}"
 }
 
+# Prints "label (status N): last output line" for every failed pull, so the
+# error record says what failed without opening the job log.
+failed_pull_summary() {
+  awk '
+    / message pull script status=/ {
+      split($0, parts, " message pull script status=")
+      if (parts[2] != "0") {
+        printf "%s%s (status %s): %s", separator, parts[1], parts[2], last_line
+        separator = "; "
+      }
+      next
+    }
+    NF { last_line = $0 }
+  ' "$1"
+}
+
 log_scheduled_job_failure() {
   local job_name="$1"
   local skill_name="$2"
   local status="$3"
   local error_count_before="$4"
-  local thread_id="${5:-}"
+  local failed_pulls="$5"
   local job_log="${LOG_DIR}/${job_name}.log"
   local error_count_after
   local details
@@ -97,11 +113,10 @@ log_scheduled_job_failure() {
     return 0
   fi
 
-  details="operation=scheduled execution
-impact=the scheduled job did not complete successfully
+  details="operation=scheduled message pulls
+impact=the failed pulls did not complete this run
 recovered=no
 exit_status=${status}
-thread_id=${thread_id:-unavailable}
 job_log=${job_log}"
 
   if [[ ! -x "$DESKTOP_ERROR_LOGGER" ]]; then
@@ -114,7 +129,7 @@ job_log=${job_log}"
     "$skill_name" \
     "$TOOLS_DIR/automation/run_scheduled_codex_skill.sh" \
     "Scheduled job failed" \
-    "${job_name} exited with status ${status} before it could reliably report the failure." \
+    "${job_name} failed: ${failed_pulls}" \
     "$details"
 }
 
@@ -171,6 +186,7 @@ run_and_record_message_pull_scripts() {
   local output_file
   local status
   local error_count_before
+  local failed_pulls
 
   mkdir -p "$LOG_DIR" "$STATE_DIR"
   error_count_before="$(desktop_error_count message-pull-scripts)"
@@ -187,6 +203,7 @@ run_and_record_message_pull_scripts() {
     cat "$output_file"
   } | append_job_log "$log_file"
 
+  failed_pulls="$(failed_pull_summary "$output_file")"
   rm -f "$output_file"
 
   if (( status != 0 )); then
@@ -194,7 +211,8 @@ run_and_record_message_pull_scripts() {
       "message-pull-scripts" \
       "message-pull-scripts" \
       "$status" \
-      "$error_count_before" || true
+      "$error_count_before" \
+      "$failed_pulls" || true
   fi
 
   if (( status != 0 && overall_status == 0 )); then
