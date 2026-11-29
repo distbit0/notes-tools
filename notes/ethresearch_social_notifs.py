@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urljoin
@@ -20,6 +21,7 @@ from social_notif_common import (
     request_json,
     require_non_empty_string,
     update_state_cursor,
+    warn_if_login_expires_soon,
 )
 
 
@@ -64,6 +66,9 @@ class EthResearchClient:
     @classmethod
     def from_brave(cls) -> "EthResearchClient":
         cookies = load_brave_cookies(("ethresear.ch",))
+        warn_if_login_expires_soon(
+            "EthResearch", cookies, "_t", ETHRESEARCH_BASE_URL, time.time()
+        )
         return cls(session=requests.Session(), cookie_header=cookies.header)
 
     def headers(self, referer: str = ETHRESEARCH_BASE_URL) -> dict[str, str]:

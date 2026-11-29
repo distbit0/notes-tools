@@ -5,6 +5,7 @@ import functools
 import json
 import re
 import struct
+import time
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import unquote
@@ -23,6 +24,7 @@ from social_notif_common import (
     request_json,
     require_non_empty_string,
     update_state_cursor,
+    warn_if_login_expires_soon,
 )
 
 
@@ -131,6 +133,7 @@ class XClient:
     @classmethod
     def from_brave(cls) -> "XClient":
         cookies = load_brave_cookies(("x.com",))
+        warn_if_login_expires_soon("X", cookies, "auth_token", "https://x.com", time.time())
         csrf_token = require_non_empty_string(
             cookies.values_by_name.get("ct0"),
             field_name="X ct0 cookie",

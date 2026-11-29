@@ -11,6 +11,8 @@ import requests
 from bs4 import BeautifulSoup
 from loguru import logger
 
+from notes_utils import send_persistent_desktop_notification
+
 
 BRAVE_COOKIES_PATH = (
     Path.home() / ".config/BraveSoftware/Brave-Browser/Default/Cookies"
@@ -33,10 +35,16 @@ GET_ATTEMPTS = 3
 GET_RETRY_DELAY_SECONDS = 2
 
 
+# Brave keeps no cookie longer than 180 days, whatever the site asks for, so a
+# browser login lapses about six months after sign-in unless the site renews it.
+LOGIN_EXPIRY_WARNING_DAYS = 7
+
+
 @dataclass(frozen=True)
 class BrowserCookies:
     header: str
     values_by_name: dict[str, str]
+    expires_by_name: dict[str, int | None]
 
 
 @dataclass(frozen=True)
@@ -224,7 +232,34 @@ def load_brave_cookies(hosts: tuple[str, ...]) -> BrowserCookies:
     return BrowserCookies(
         header="; ".join(f"{cookie.name}={cookie.value}" for cookie in cookies),
         values_by_name=values_by_name,
+        expires_by_name={cookie.name: cookie.expires for cookie in cookies},
     )
+
+
+def warn_if_login_expires_soon(
+    source_name: str,
+    cookies: BrowserCookies,
+    login_cookie_name: str,
+    sign_in_url: str,
+    now: float,
+) -> None:
+    expires = cookies.expires_by_name.get(login_cookie_name)
+    if expires is None or expires - now > LOGIN_EXPIRY_WARNING_DAYS * 86400:
+        return
+    expiry_date = datetime.fromtimestamp(expires).date().isoformat()
+    logger.warning(
+        f"{source_name} login in Brave expires {expiry_date}; sign out and back "
+        f"in at {sign_in_url} in Brave to renew it"
+    )
+    try:
+        send_persistent_desktop_notification(
+            app_name=source_name,
+            summary=f"{source_name} login in Brave expires {expiry_date}",
+            category=source_name.lower(),
+            on_click_url=sign_in_url,
+        )
+    except Exception as exc:
+        logger.warning(f"Failed to send {source_name} login expiry notification: {exc}")
 
 
 def request_json(

@@ -299,6 +299,46 @@ def test_lesswrong_client_uses_current_streaming_graphql_contract() -> None:
     ]
 
 
+# Brave's real expiry for the X auth_token cookie, read on 2026-11-30: 180 days
+# after the June sign-in, although X asked for years.
+CAPTURED_X_AUTH_TOKEN_EXPIRES = 1797158888
+
+
+def test_login_expiry_warning_starts_a_week_before_brave_drops_the_cookie(
+    monkeypatch,
+) -> None:
+    notifications = []
+    monkeypatch.setattr(
+        social_notif_common,
+        "send_persistent_desktop_notification",
+        lambda **notification: notifications.append(notification),
+    )
+    cookies = social_notif_common.BrowserCookies(
+        header="auth_token=captured_value",
+        values_by_name={"auth_token": "captured_value"},
+        expires_by_name={"auth_token": CAPTURED_X_AUTH_TOKEN_EXPIRES},
+    )
+
+    thirteen_days_before_expiry = CAPTURED_X_AUTH_TOKEN_EXPIRES - 13 * 86400
+    social_notif_common.warn_if_login_expires_soon(
+        "X", cookies, "auth_token", "https://x.com", thirteen_days_before_expiry
+    )
+    assert notifications == []
+
+    six_days_before_expiry = CAPTURED_X_AUTH_TOKEN_EXPIRES - 6 * 86400
+    social_notif_common.warn_if_login_expires_soon(
+        "X", cookies, "auth_token", "https://x.com", six_days_before_expiry
+    )
+    assert notifications == [
+        {
+            "app_name": "X",
+            "summary": "X login in Brave expires 2026-12-13",
+            "category": "x",
+            "on_click_url": "https://x.com",
+        }
+    ]
+
+
 def test_request_json_retries_captured_transient_get(monkeypatch) -> None:
     session = Mock(spec=requests.Session)
     session.request.return_value = captured_x_internal_error_response()

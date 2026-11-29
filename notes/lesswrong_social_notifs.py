@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urljoin
@@ -19,6 +20,7 @@ from social_notif_common import (
     request_json,
     require_non_empty_string,
     update_state_cursor,
+    warn_if_login_expires_soon,
 )
 
 
@@ -68,6 +70,9 @@ class LessWrongClient:
     @classmethod
     def from_brave(cls) -> "LessWrongClient":
         cookies = load_brave_cookies(("lesswrong.com",))
+        warn_if_login_expires_soon(
+            "LessWrong", cookies, "loginToken", LESSWRONG_BASE_URL, time.time()
+        )
         return cls(session=requests.Session(), cookie_header=cookies.header)
 
     def graphql(
@@ -124,8 +129,8 @@ class LessWrongClient:
             "query CurrentUserForNotifications { currentUser { _id } }",
         )
         if "currentUser" in data and data["currentUser"] is None:
-            # The site never expires its login cookie, so this means Brave was
-            # logged out and needs signing in again.
+            # Brave's login cookie lapsed (Brave keeps cookies at most 180 days)
+            # or Brave was logged out; either way only a new sign-in fixes it.
             try:
                 send_persistent_desktop_notification(
                     app_name="LessWrong",

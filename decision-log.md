@@ -1,11 +1,11 @@
 # Decision Log
 
-## LessWrong sign-out needs the user
+## Browser logins for social pulls lapse after 180 days
 
 - Date: 2026-11-30
-- Finding: LessWrong's `loginToken` cookie lasts 10 years and its server-side token 100 years, and the server only deletes the cookie on an explicit logout. A `currentUser: null` reply therefore means Brave was logged out, not that a session expired. Brave stayed logged out from 24 Nov for six days without anyone noticing.
-- Decision: the importer reports that state as a sign-in request naming the site and sends one persistent desktop alert (Dunst stacks the repeats). It does not skip LessWrong or advance its cursor.
-- Constraint: an agent cannot sign in on its own. Brave keeps no LessWrong password, and "Log in with Google" attaches to the account with the same email or else creates a new account. Use it only once the user confirms it is linked.
+- Finding: Brave keeps no cookie longer than 180 days, whatever the site asks for. LessWrong asks for 10 years and X for years, but Brave stores both logins for 180 days, and neither site renews the cookie while you stay signed in. So the X, LessWrong and EthResearch pulls, which reuse Brave's logins, lose them about six months after each sign-in. EthResearch (Discourse) sets 60 days and renews on visits. LessWrong's login most likely lapsed this way on 24 Nov 2026, and its pulls then failed for six days without anyone noticing.
+- Decision: each collector warns, in its log and with one persistent desktop alert (Dunst stacks the repeats), from 7 days before its login cookie expires. A signed-out LessWrong raises a sign-in request and alerts. No collector skips its source or advances its cursor while signed out.
+- Constraint: an agent cannot sign in on its own. Brave keeps no LessWrong password, and LessWrong's "Log in with Google" attaches to the account with the same email or else creates a new account.
 
 ## Agent-created notes are identified from session logs
 
