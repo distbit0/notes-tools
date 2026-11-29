@@ -3,7 +3,7 @@
 ## Browser logins for social pulls lapse after 180 days
 
 - Date: 2026-11-30
-- Finding: Brave keeps no cookie longer than 180 days, whatever the site asks for. LessWrong asks for 10 years and X for years, but Brave stores both logins for 180 days, and neither site renews the cookie while you stay signed in. So the X, LessWrong and EthResearch pulls, which reuse Brave's logins, lose them about six months after each sign-in. EthResearch (Discourse) sets 60 days and renews on visits. LessWrong's login most likely lapsed this way on 24 Nov 2026, and its pulls then failed for six days without anyone noticing.
+- Finding: Brave keeps no cookie longer than 180 days, whatever the site asks for (no cookie in the Default profile outlives that). LessWrong asks for 10 years but gets 180 days. Neither LessWrong nor X renews its login cookie while you stay signed in (X's `auth_token` was last set at the June sign-in), so the X, LessWrong and EthResearch pulls, which reuse Brave's logins, lose them about six months after each sign-in. EthResearch's login cookie lasts 60 days. LessWrong's pulls failed for six days from 24 Nov 2026 without anyone noticing, most likely because its login reached this limit.
 - Decision: each collector warns, in its log and with one persistent desktop alert (Dunst stacks the repeats), from 7 days before its login cookie expires. A signed-out LessWrong raises a sign-in request and alerts. No collector skips its source or advances its cursor while signed out.
 - Constraint: an agent cannot sign in on its own. Brave keeps no LessWrong password, and LessWrong's "Log in with Google" attaches to the account with the same email or else creates a new account.
 

@@ -300,7 +300,7 @@ def test_lesswrong_client_uses_current_streaming_graphql_contract() -> None:
 
 
 # Brave's real expiry for the X auth_token cookie, read on 2026-11-30: 180 days
-# after the June sign-in, although X asked for years.
+# after the June sign-in.
 CAPTURED_X_AUTH_TOKEN_EXPIRES = 1797158888
 
 
