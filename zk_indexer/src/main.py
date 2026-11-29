@@ -1,7 +1,10 @@
 import json
 from pathlib import Path
 import re
+import subprocess
 from loguru import logger
+
+from agent_notes import find_agent_created_notes
 
 # CONFIG_FILE = Path("../config.json").resolve() # Assuming main.py is in src/
 CONFIG_FILE = Path(__file__).resolve().parent.parent / "config.json"
@@ -248,6 +251,30 @@ def _append_lines_to_file(file_path: Path, lines_to_append: list[str]):
         logger.error(f"Error appending to {file_path}: {e}")
 
 
+def _index_agent_created_notes(zk_path: Path, unindexed_normalized: set[str], all_notes_data: dict[str, str]) -> set[str]:
+    """Links unindexed notes that Claude or Codex sessions created from the agent notes index.
+
+    Their creators already tell the user about them, so the returned normalized names are not reported as unindexed.
+    """
+    normalized_by_file_name = {f"{all_notes_data[name]}.md": name for name in unindexed_normalized}
+    agent_created = find_agent_created_notes(zk_path, set(normalized_by_file_name))
+    if not agent_created:
+        return set()
+    index_path = zk_path / json.loads(CONFIG_FILE.read_text())["agent_notes_index_file_name"]
+    missing_final_newline = index_path.exists() and not index_path.read_text(encoding="utf-8").endswith("\n")
+    with index_path.open("a", encoding="utf-8") as index_file:
+        index_file.write("\n" * missing_final_newline)
+        for file_name, provenance in sorted(agent_created.items()):
+            index_file.write(f"- [[{Path(file_name).stem}]] ({provenance})\n")
+    logger.info(f"Linked {len(agent_created)} agent-created note(s) from {index_path.name}: {sorted(agent_created)}")
+    return {normalized_by_file_name[file_name] for file_name in agent_created}
+
+
+def _report_desktop_error(title: str, message: str):
+    logger_script = json.loads(CONFIG_FILE.read_text())["desktop_error_logger"]
+    subprocess.run([logger_script, "zk_indexer", str(Path(__file__).resolve()), title, message], check=False)
+
+
 def _update_unindexed_md_file(unindexed_md_path: Path, current_unindexed_normalized: set[str], all_notes_data: dict[str, str]):
     """Coordinates the update of the unindexed.md file and appends additions to inbox-index.md."""
 
@@ -345,6 +372,11 @@ def main():
     # Phase 3: Determine unindexed notes and update unindexed.md
     logger.info("Starting Phase 3: Determining unindexed notes and updating unindexed.md.")
     unindexed_notes_normalized = _determine_unindexed_notes(all_notes_data, notes_linked_from_indices_normalized)
+    try:
+        unindexed_notes_normalized -= _index_agent_created_notes(zk_path, unindexed_notes_normalized, all_notes_data)
+    except Exception as error:
+        logger.exception("Agent-note detection failed; reporting every unindexed note.")
+        _report_desktop_error("Agent-note detection failed", f"{type(error).__name__}: {error}")
     unindexed_md_path = zk_path
     _update_unindexed_md_file(unindexed_md_path, unindexed_notes_normalized, all_notes_data)
 
