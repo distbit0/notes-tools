@@ -893,16 +893,25 @@ class FakeTranscriptions:
     def __init__(self, failure: Exception | None = None) -> None:
         self.failure = failure
         self.failing_chunks: set[str] = set()
+        self.capped_chunks: set[str] = set()
         self.requested_chunks: list[str] = []
 
-    def create(self, *, model: str, file, response_format: str) -> str:
+    def create(self, *, model: str, file, response_format: str) -> SimpleNamespace:
         chunk_name = Path(file.name).stem
         self.requested_chunks.append(chunk_name)
         if self.failure:
             raise self.failure
         if chunk_name in self.failing_chunks:
             raise RuntimeError("transcription failed")
-        return f"text of {chunk_name}"
+        output_tokens = (
+            pullTempNotes.TRANSCRIPTION_MAX_OUTPUT_TOKENS
+            if chunk_name in self.capped_chunks
+            else 5
+        )
+        return SimpleNamespace(
+            text=f"text of {chunk_name}",
+            usage=SimpleNamespace(output_tokens=output_tokens),
+        )
 
 
 @pytest.fixture
@@ -1191,3 +1200,24 @@ def test_commit_processed_mp3_batch_records_audio_only_after_text_is_saved(
     assert pullTempNotes.processed_hashes.is_hash_processed("recording-hash")
     assert not transcript_dir.exists()
     assert len(trashed_paths) == 1
+
+
+def test_process_mp3_file_marks_a_chunk_cut_off_at_the_output_limit(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    transcriptions: FakeTranscriptions,
+) -> None:
+    monkeypatch.setattr(pullTempNotes, "TRANSCRIPTION_CHUNK_SECONDS", 2)
+    recording = record_audio(tmp_path / "recording.mp3", seconds=5)
+    transcriptions.capped_chunks = {"chunk-00001"}
+
+    transcript, was_transcribed = pullTempNotes.processMp3File(
+        recording, tmp_path / "transcripts"
+    )
+
+    assert was_transcribed
+    chunk_transcripts = transcript.split("\n\n")
+    assert chunk_transcripts[0] == "text of chunk-00000"
+    assert chunk_transcripts[1] == "text of chunk-00001"
+    assert chunk_transcripts[2] == pullTempNotes.TRUNCATED_CHUNK_MARKER
+    assert chunk_transcripts[3] == "text of chunk-00002"

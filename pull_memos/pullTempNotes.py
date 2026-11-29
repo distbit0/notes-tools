@@ -61,8 +61,15 @@ LOCK_FILE = os.path.join(LOG_DIR, "pullTempNotes.lock")
 KEEP_URL_RETRY_COUNTS_FILE = os.path.join(LOG_DIR, "keep_url_retry_counts.json")
 KEEP_CAPTURE_LEDGER_FILE = os.path.join(LOG_DIR, "keep_capture_ledger.json")
 AUDIO_TRANSCRIPTS_DIR = os.path.join(LOG_DIR, "audio_transcripts")
-# Known to fit one gpt-4o-transcribe request; OpenAI only publishes the 25 MB limit.
-TRANSCRIPTION_CHUNK_SECONDS = 1100
+# gpt-4o-transcribe stops after 2,000 output tokens. Dense conversation runs to
+# about 250 tokens a minute, so 5-minute chunks stay under it; 1100-second
+# chunks silently lost the second half of every busy stretch.
+TRANSCRIPTION_CHUNK_SECONDS = 300
+TRANSCRIPTION_MAX_OUTPUT_TOKENS = 2000
+TRUNCATED_CHUNK_MARKER = (
+    "[transcription stopped at the model's output limit; "
+    "the rest of this chunk's speech is missing]"
+)
 TRANSCRIPTION_WORKERS = 20
 MAX_KEEP_URL_CONVERSION_ATTEMPTS = 3
 
@@ -531,11 +538,18 @@ def transcribe_audio_chunk(client, chunk_path, transcript_path):
     if transcript_path.exists():
         return transcript_path.read_text()
     with open(chunk_path, "rb") as audio_file:
-        transcript = client.audio.transcriptions.create(
+        response = client.audio.transcriptions.create(
             model="gpt-4o-transcribe",
             file=audio_file,
-            response_format="text",
+            response_format="json",
         )
+    transcript = response.text
+    if response.usage.output_tokens >= TRANSCRIPTION_MAX_OUTPUT_TOKENS:
+        # Retrying would bill the same truncated chunk every run, so mark the gap.
+        logger.error(
+            f"{chunk_path} hit the transcription output limit; the rest of its speech is missing"
+        )
+        transcript += "\n\n" + TRUNCATED_CHUNK_MARKER
     transcript_path.write_text(transcript)
     return transcript
 
