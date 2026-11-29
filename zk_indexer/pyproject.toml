@@ -12,6 +12,14 @@ requires-python = ">=3.13"
 license = {text = "UNLICENCE"}
 readme = "README.md"
 
+[dependency-groups]
+dev = [
+    "pytest>=9.0.2",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"

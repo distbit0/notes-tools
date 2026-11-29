@@ -45,7 +45,7 @@ The tables cover runnable entry points. The remaining Python and JavaScript file
 | `syncToGist/bookmarksSync.py` | Publishes browser bookmark folders marked `SHARE` as Gists and builds a Gist index. |
 | `syncToGist/notesSync.py` | Publishes notes marked `#share` and their linked notes as interconnected Gists. |
 | `syncToGist/teleportWikilinks.py` | Replaces specially marked wikilinks with backlinks in the linked notes. |
-| `zk_indexer/src/main.py` | Finds notes absent from index notes, updates `unindexed.md`, and tags index files. |
+| `zk_indexer/src/main.py` | Finds notes absent from index notes, links the ones Claude or Codex sessions created from an agent notes index, alerts on the rest in the notes inbox, and tags index files. |
 
 ## Running
 
