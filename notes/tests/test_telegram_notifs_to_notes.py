@@ -1,10 +1,15 @@
 import asyncio
+import os
 from pathlib import Path
 from datetime import datetime, timezone
 from types import SimpleNamespace
 import sys
+import time
 
 import pytest
+from telethon import TelegramClient
+from telethon.crypto import AuthKey
+from telethon.sessions import StringSession
 from telethon.tl.types import MessageActionEmpty, MessageService, PeerUser
 
 from private_test_data import PRIVATE_TEST_DATA
@@ -744,3 +749,54 @@ def test_telegram_auth_check_notifies_and_fails_when_unauthorized(
         )
 
     assert notifications == ["main1"]
+
+
+def test_connect_telegram_fails_clearly_when_first_reply_never_arrives() -> None:
+    # A real Telethon client against a local server that accepts the connection
+    # and reads Telethon's first request but never replies, like the hung runs
+    # where Telethon dropped that reply as "very new".
+    async def scenario() -> tuple[str, int, float, bool]:
+        received_bytes = bytearray()
+
+        async def swallow_without_replying(reader, _writer) -> None:
+            while chunk := await reader.read(4096):
+                received_bytes.extend(chunk)
+
+        server = await asyncio.start_server(swallow_without_replying, "127.0.0.1", 0)
+        port = server.sockets[0].getsockname()[1]
+        session = StringSession()
+        session.set_dc(2, "127.0.0.1", port)
+        session.auth_key = AuthKey(os.urandom(256))
+        client = TelegramClient(
+            session,
+            telegram_notifs_to_notes.telegram_api_id(),
+            telegram_notifs_to_notes.require_env(
+                telegram_notifs_to_notes.TELEGRAM_API_HASH_ENV
+            ),
+        )
+
+        started = time.monotonic()
+        try:
+            with pytest.raises(RuntimeError) as raised:
+                await telegram_notifs_to_notes.connect_telegram(client, 1)
+            elapsed_seconds = time.monotonic() - started
+        finally:
+            await asyncio.wait_for(client.disconnect(), timeout=15)
+            server.close()
+            await server.wait_closed()
+
+        return (
+            str(raised.value),
+            len(received_bytes),
+            elapsed_seconds,
+            client.is_connected(),
+        )
+
+    message, received_byte_count, elapsed_seconds, still_connected = asyncio.run(
+        scenario()
+    )
+
+    assert "did not finish within 1s" in message
+    assert received_byte_count > 0
+    assert 1 <= elapsed_seconds < 5
+    assert not still_connected

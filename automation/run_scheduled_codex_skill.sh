@@ -13,6 +13,10 @@ readonly STATE_DIR="${XDG_STATE_HOME:-${HOME}/.local/state}/scheduled-codex"
 readonly DESKTOP_ERROR_LOG="${DESKTOP_ERROR_LOG_PATH:-${HOME}/dev/error_log.txt}"
 readonly DESKTOP_ERROR_LOGGER="${DESKTOP_ERROR_LOGGER:-${HOME}/dev/misc/automation/log_desktop_error.sh}"
 readonly NOTES_AUTO_COMMIT_LOCK="${SCHEDULED_CODEX_NOTES_AUTO_COMMIT_LOCK:-${NOTES_DIR}/.git/git_auto_commit.lock}"
+# Each importer gets this long before it is stopped, so one hung importer
+# cannot hold the locks and block the later pulls. Telegram, the slowest,
+# normally takes about a minute.
+readonly MESSAGE_PULL_TIMEOUT_SECONDS="${SCHEDULED_CODEX_MESSAGE_PULL_TIMEOUT_SECONDS:-300}"
 
 usage() {
   echo "Usage: $0 message-replies" >&2
@@ -130,9 +134,14 @@ run_message_pull_script() {
   printf 'running %s message pull script: %s\n' "$label" "$script_path"
   (
     cd "$TOOLS_DIR"
-    uv run --env-file .env python "$script_path" < /dev/null
+    timeout --kill-after=30 "$MESSAGE_PULL_TIMEOUT_SECONDS" \
+      uv run --env-file .env python "$script_path" < /dev/null
   ) || status=$?
   status="${status:-0}"
+  if (( status == 124 )); then
+    printf '%s message pull script timed out after %ss\n' \
+      "$label" "$MESSAGE_PULL_TIMEOUT_SECONDS"
+  fi
   printf '%s message pull script status=%s\n' "$label" "$status"
   return "$status"
 }

@@ -46,6 +46,10 @@ NOTES_FILE = Path.home() / "notes/inbox-index.md"
 LOG_PATH = Path(__file__).with_name("telegram-notifs.log")
 STATE_PATH = Path.home() / ".local/state/telegram-notifs-state.json"
 SMALL_GROUP_MAX_PARTICIPANTS = 15
+# A healthy connect takes a few seconds. Telethon's own TCP retries give up
+# within about 66 seconds with their own error, so this deadline only catches
+# a connection that is up but never answers.
+TELEGRAM_CONNECT_TIMEOUT_SECONDS = 90
 
 
 @dataclass(frozen=True)
@@ -93,6 +97,24 @@ def notify_telegram_reauth_needed(session_name: str) -> None:
         ),
         category="telegram",
     )
+
+
+async def connect_telegram(client: TelegramClient, timeout_seconds: float) -> None:
+    # Telethon sets its clock offset from the first server message on a
+    # connection. When a slow link delivers that message tens of seconds late,
+    # every later reply looks "very new" and is dropped, and connect() waits
+    # forever for the reply to its first request.
+    try:
+        async with asyncio.timeout(timeout_seconds):
+            await client.connect()
+    except TimeoutError as exc:
+        raise RuntimeError(
+            f"Telegram connect did not finish within {timeout_seconds:g}s: "
+            "Telethon is still waiting for the reply to its first request. "
+            "If 'Server sent a very new message' warnings came first, a delayed "
+            "first server message skewed Telethon's clock offset and it "
+            "dropped that reply."
+        ) from exc
 
 
 async def ensure_telegram_authorized(
@@ -733,8 +755,8 @@ async def run() -> int:
     state = load_state(STATE_PATH)
 
     client = TelegramClient(session_name, api_id, api_hash)
-    await client.connect()
     try:
+        await connect_telegram(client, TELEGRAM_CONNECT_TIMEOUT_SECONDS)
         await ensure_telegram_authorized(client, session_name)
         notifications, next_state = await collect_notifications(client, state)
     finally:

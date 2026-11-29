@@ -26,7 +26,7 @@ The tables cover runnable entry points. The remaining Python and JavaScript file
 
 | Script | Purpose |
 | --- | --- |
-| `run_scheduled_codex_skill.sh` | Runs the message importers for the 15-minute timer, with locking and logs. Recurring skill jobs run as Claude Desktop scheduled tasks instead. |
+| `run_scheduled_codex_skill.sh` | Runs the message importers for the 15-minute timer, with locking, a time limit per importer, and logs. Recurring skill jobs run as Claude Desktop scheduled tasks instead. |
 | `strip_context_frontmatter_fields.py` | Removes publishing-only `gist_url` and `live` fields from context-note frontmatter. |
 
 ### Standalone tools

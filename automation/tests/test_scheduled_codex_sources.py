@@ -168,3 +168,57 @@ exec /usr/bin/tee "$@"
     assert PULL_DONE in first_stdout
     assert PULL_DONE in second_stdout
     assert tee_started_path.read_text(encoding="utf-8").count("\n") == 2
+
+
+def test_hung_message_pull_is_stopped_and_later_pulls_still_run(
+    tmp_path: Path,
+) -> None:
+    environment = message_pull_environment(tmp_path)
+    hung_pid_path = tmp_path / "hung-importer.pid"
+    failure_logger_calls_path = tmp_path / "failure-logger-calls"
+    stub_uv = tmp_path / "bin/uv"
+    stub_uv.write_text(
+        r"""#!/usr/bin/env bash
+if [[ "$*" == *telegram_notifs_to_notes.py* ]]; then
+  printf '%s\n' "$$" > "$TEST_HUNG_PID"
+  exec /usr/bin/sleep 600
+fi
+""",
+        encoding="utf-8",
+    )
+    failure_logger = tmp_path / "bin/failure-logger"
+    failure_logger.write_text(
+        '#!/usr/bin/env bash\nprintf \'%s\\n\' "$4" >> "$TEST_FAILURE_LOGGER_CALLS"\n',
+        encoding="utf-8",
+    )
+    failure_logger.chmod(0o700)
+    environment |= {
+        "DESKTOP_ERROR_LOGGER": str(failure_logger),
+        "SCHEDULED_CODEX_MESSAGE_PULL_TIMEOUT_SECONDS": "1",
+        "TEST_FAILURE_LOGGER_CALLS": str(failure_logger_calls_path),
+        "TEST_HUNG_PID": str(hung_pid_path),
+    }
+
+    started = time.monotonic()
+    result = subprocess.run(
+        [str(SCHEDULER), "message-replies"],
+        cwd=REPO_ROOT,
+        env=environment,
+        text=True,
+        capture_output=True,
+        check=False,
+        timeout=30,
+    )
+    elapsed_seconds = time.monotonic() - started
+
+    assert result.returncode == 124, result.stderr
+    assert elapsed_seconds < 10
+    assert "telegram message pull script timed out after 1s" in result.stdout
+    assert "telegram message pull script status=124" in result.stdout
+    for later_label in ("signal", "discord", "social"):
+        assert f"{later_label} message pull script status=0" in result.stdout
+    assert not Path(f"/proc/{int(hung_pid_path.read_text())}").exists()
+    assert failure_logger_calls_path.read_text(encoding="utf-8").splitlines() == [
+        "message-pull-scripts exited with status 124 before it could reliably "
+        "report the failure."
+    ]
