@@ -1,23 +1,11 @@
 # Decision Log
 
-## Interactive todo kickoff scheduling
+## Recurring skill jobs run as Claude Desktop tasks
 
-- Date: 2026-08-26
-- Decision: disable automatic `scheduled-todo-kickoff` runs while retaining the kickoff implementation and its 11:00, 16:00, and 21:00 configuration for possible re-enablement or manual use.
-- Rationale: stop automatically opening todo sessions in Herdr without disabling the shared slot timers, which continue to run unrelated scheduled Codex jobs.
-
-## Scheduled contradiction processing
-
-- Date: 2026-07-16
-- Decision: run `scheduled-resolve-contradictions` every six days at 04:00 on phase 1 as an unattended `exec` session, and disable the separate `scheduled-note-critique` detector. The resolver's phase is disjoint from the three-day tweet job and the other six-day 04:00 job.
-- Purpose: use contradictions to find consequential errors in prior thinking, derive novel or useful implications, and propose improvements rather than merely reconcile incompatible statements.
-
-## Goal advancement scheduling
-
-- Date: 2026-11-27
-- Decision: goal advancement no longer runs through this wrapper. It runs as the Claude Desktop scheduled task `goal-advancement` (07:00, cron `*/3` day of month), whose planner launches one background `claude --bg --remote-control` session per chosen action. Review and feedback happen in those chats; the Codex `feedback.md` is retired.
-- Rationale: the user reviews from the Claude app and phone and doesn't want to edit feedback files. Desktop tasks run only while the app is open, and cron `*/3` gives an occasional one-day gap at month ends.
-- Leftover: the `daily-goal-advancement` Codex profile is unused.
+- Date: 2026-11-29
+- Decision: no skill job runs through `run_scheduled_codex_skill.sh` any more. Goal advancement moved on 2026-11-27, and the other recurring skill jobs on 2026-11-29. They run as Claude Desktop scheduled tasks under `~/notes/.agents/skills/claude-scheduled-tasks/SKILL.md`, which lists their schedules. The wrapper now only runs the 15-minute message importers. Its Codex job code, cadence and slot logic, Infolio preselection and todo-kickoff wiring were removed; recover them from Git history if Codex scheduling is wanted again.
+- Rationale: the user reviews from the Claude app and phone and doesn't want to edit feedback files. Desktop tasks run only while the app is open and the laptop is awake, which the user accepted.
+- Leftovers: the disabled `scheduled-codex-skills@*.timer` units and their service remain in `~/.config/systemd/user` (managed by chezmoi). `start_random_todo.py` remains for manual use. The `daily-goal-advancement` Codex profile is unused.
 
 ## Message reply drafting
 
@@ -25,38 +13,3 @@
 - Decision: keep the 15-minute unified message pulls active, but do not automatically run `scheduled-draft-message-replies` after them.
 - Scope: retain the drafting skill for explicit manual invocation only, with implicit invocation disabled.
 - Rationale: message ingestion and reply drafting are separate choices. Frequent notification capture should not itself authorize generated replies.
-
-## Behavior-aware hard feedback scheduling
-
-- Date: 2026-07-13
-- Decision: run `scheduled-hard-feedback` every five days at 05:00 on phase 3, using the enabled 05:00 user timer.
-- Rationale: the redesigned skill needs multiple days of completed time-allocation evidence, while its phase keeps it separate from the other five-day jobs at 05:00.
-- Constraints: the skill must remain an unattended `exec` session, emit at most one decision-changing item, and no-op clearly when its ICS evidence is missing, stale, or insufficient.
-
-## Scheduled skill cadence revision
-
-- Date: 2026-07-13
-- Decision: run tweet ideas every three days at 04:00; idea-space search every five days at 05:00; the security audit every three weeks on Sunday at 11:00; and assistant-chat distillation every two days at 16:00.
-- Rationale: separating the three-day and five-day jobs preserves the one-Codex-job-per-slot invariant without changing their requested frequencies.
-- Reliability: cadence phase is derived from the scheduled slot, not the wall-clock replay time, so a persistent timer catch-up after the slot cannot incorrectly skip a due job. This fixes the missed tweet-ideas catch-up observed on 2026-07-08.
-
-## Scheduled Infolio relevance preparation
-
-- Date: 2026-07-12
-- Decision: run the Infolio relevance job every three days at 21:00 and prepare its article selection before starting Codex, so the five selected Lineate URLs appear in the initial prompt.
-- Rationale: all 04:00 cadence phases overlap an existing six-day job, while the scheduler intentionally limits each time slot to one Codex job. Preselection makes duplicate exclusion deterministic and prevents Codex from changing the sampled batch.
-- Constraints: keep the 21:00 timer disabled until Infolio's `documents.lineate_url` migration is live and the notes-tools environment has its service-role credential.
-
-## Weekly security audit scheduling
-
-- Date: 2026-07-12
-- Decision: run `scheduled-security-audit` every Sunday at 11:00 through the existing scheduled Codex wrapper and user timer.
-- Rationale: keep the security audit on the established unattended-job path while separating its system inspection from the 04:00 note-processing slot.
-- Constraints: the audit runs as an ordinary user, records inaccessible privileged checks as coverage gaps, and proposes rather than applies fixes.
-
-## Scheduled Codex execution boundary
-
-- The shared wrapper always runs scheduled skills from `~/notes`; each skill owns its own file selection and mutation policy, while systemd owns wakeups and the wrapper owns cadence.
-- Scheduled jobs use `exec` sessions so conversation-processing jobs cannot ingest their own automation threads; `cli` remains available when a job must appear in normal Codex thread lists.
-- Message importers run independently of reply drafting.
-- Codex state-schema failures remain explicit; the scheduler must not silently switch execution paths.
