@@ -40,6 +40,13 @@
 - Literal top-level `msg - *.md` filenames are a deliberate reply-workflow interface. Filename normalization preserves them, and cleanup considers them live only when linked by a non-message note.
 - Discord pulling is temporarily disabled by `DISCORD_POLLING_ENABLED = False`; its implementation, scheduled entry, and state remain intact for later re-enablement.
 
+## Signal capture goes through the durable archive
+
+- Receiving consumes Signal's server queue, so the importer never runs `signal-cli receive` itself. It calls `~/dev/misc/messaging/signal_receive_capture.py` with no outer timeout, because a killed capture strands envelopes in a `.partial` file. It then processes every completed `signal-receive-*.jsonl` archive not yet listed in its state, so captures made by other agents also reach the inbox. Archives are immutable once renamed, so the processed-name set is the whole cursor. The importer deletes only its own run's zero-byte archive.
+- Telegram's rules carry over: DMs, groups under 15 members that are not muted, and mentions or replies to the user anywhere. A read-sync from the phone, found in any archive processed in the same run, suppresses the notification, just as Telegram's upstream unread count does. As a result, the 27–29 Nov 2026 backlog produced no inbox lines: everything unmuted in it had already been read on the phone.
+- signal-cli has no command that reports group mute state. The importer reads `mutedUntilTimestamp` (field 6 of the synced GroupV2Record) from signal-cli's local `account.db` read-only, and fails loudly when a group has no storage record. A signal-cli upgrade that changes this storage breaks group classification visibly, never silently.
+- Signal entries carry no URL: there is no web client, and `signal.me` links would put phone numbers in the notes and their gists.
+
 ## ChatGPT archive is an append-only message ledger
 
 - Sync only active conversations updated since the configured cutoff. The local state records seen message IDs, so deleting an exported Markdown file does not cause old messages to be reconstructed.
