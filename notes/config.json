@@ -2,12 +2,12 @@
   "chatgptConversationSync": {
     "braveExecutable": "/usr/bin/brave-browser"
   },
-  "infolioArticleRelevance": {
+  "germaneArticles": {
     "supabaseUrl": "https://layrhtjizwqdtagpehli.supabase.co",
     "ownerUserId": "26ef52d2-521a-4c71-a582-d898fb490fe2",
     "viewSlug": "all",
     "queueFilter": "unread",
-    "poolSize": 30,
-    "sampleSize": 10
+    "rankTag": "novelty",
+    "batchSize": 10
   }
 }
