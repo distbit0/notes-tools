@@ -3,8 +3,8 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-from dataclasses import dataclass
-from datetime import datetime, timezone
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +21,7 @@ from telethon.tl.types import (
 )
 from telethon.utils import get_peer_id
 
+import dm_ledger
 from message_notif_logging import (
     MessageLogEntry,
     ReplyContext,
@@ -45,6 +46,10 @@ TELEGRAM_AUTH_COMMAND = (
 NOTES_FILE = Path.home() / "notes/inbox-index.md"
 LOG_PATH = Path(__file__).with_name("telegram-notifs.log")
 STATE_PATH = Path.home() / ".local/state/telegram-notifs-state.json"
+# Newest message id (service messages included) recorded per DM chat in the ledger.
+DM_LEDGER_STATE_PATH = Path.home() / ".local/state/telegram-dm-ledger-state.json"
+# A DM chat with no ledger entry yet is recorded from this far back.
+DM_LEDGER_INITIAL_LOOKBACK = timedelta(days=7)
 SMALL_GROUP_MAX_PARTICIPANTS = 15
 # A healthy connect takes a few seconds. Telethon's own TCP retries give up
 # within about 66 seconds with their own error, so this deadline only catches
@@ -622,9 +627,81 @@ def build_notification(
     )
 
 
+@dataclass
+class DmLedgerCollector:
+    """Collects both sides of each non-bot DM chat, read or unread, for dm_ledger."""
+
+    latest_message_ids: dict[str, int]
+    since_ms: int
+    records: list[dict[str, Any]] = field(default_factory=list)
+
+    async def collect(self, client: TelegramClient, dialog: Any, entity: Any) -> None:
+        if getattr(entity, "bot", False):
+            return
+        conversation_id = str(dialog_entity_id(entity))
+        latest_id = self.latest_message_ids.get(conversation_id)
+        top_message = dialog.message
+        # The dialog list already carries each chat's newest message, so idle
+        # chats cost no request.
+        if top_message is None or (latest_id is not None and top_message.id <= latest_id):
+            return
+        if latest_id is None and message_sort_key(top_message)[0] < self.since_ms:
+            return
+        conversation_name = display_name(entity, dialog.name)
+        new_records = []
+        async for message in client.iter_messages(entity, min_id=latest_id or 0):
+            timestamp_ms, message_id = message_sort_key(message)
+            if latest_id is None and timestamp_ms < self.since_ms:
+                break
+            self.latest_message_ids[conversation_id] = max(
+                message_id, self.latest_message_ids.get(conversation_id, 0)
+            )
+            if isinstance(message, MessageService):
+                continue
+            reply_id = getattr(message, "reply_to_msg_id", None)
+            new_records.append(
+                dm_ledger.ledger_record(
+                    conversation_id=conversation_id,
+                    conversation_name=conversation_name,
+                    message_id=str(message_id),
+                    timestamp_ms=timestamp_ms,
+                    from_me=bool(message.out),
+                    sender_name="me" if message.out else conversation_name,
+                    text=raw_message_text(message),
+                    reply_to_message_id=str(reply_id) if isinstance(reply_id, int) else None,
+                )
+            )
+        self.records.extend(reversed(new_records))
+
+
+def load_dm_ledger_collector(path: Path, now: datetime) -> DmLedgerCollector:
+    latest_message_ids = (
+        json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    )
+    if not isinstance(latest_message_ids, dict) or not all(
+        isinstance(value, int) for value in latest_message_ids.values()
+    ):
+        raise RuntimeError(f"Invalid Telegram DM ledger state: {path}")
+    return DmLedgerCollector(
+        latest_message_ids=latest_message_ids,
+        since_ms=int((now - DM_LEDGER_INITIAL_LOOKBACK).timestamp() * 1000),
+    )
+
+
+def save_dm_ledger(path: Path, collector: DmLedgerCollector) -> None:
+    # Appending first means a crash before the state write only repeats records.
+    dm_ledger.append_records("telegram", collector.records)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(collector.latest_message_ids, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+
+
 async def collect_notifications(
     client: TelegramClient,
     state: dict[str, dict[int, MessageCursor]],
+    dm_ledger_collector: DmLedgerCollector | None = None,
 ) -> tuple[list[TelegramNotification], dict[str, dict[int, MessageCursor]]]:
     notifications: list[TelegramNotification] = []
     sender_name_cache: dict[int, str] = {}
@@ -633,6 +710,8 @@ async def collect_notifications(
         entity = dialog.entity
         if entity is None:
             continue
+        if dialog.is_user and dm_ledger_collector is not None:
+            await dm_ledger_collector.collect(client, dialog, entity)
 
         chat_id = dialog_entity_id(entity)
         conversation_name = None if dialog.is_user else display_name(entity, dialog.name)
@@ -753,12 +832,17 @@ async def run() -> int:
     session_name = require_env(TELEGRAM_SESSION_NAME_ENV)
 
     state = load_state(STATE_PATH)
+    dm_ledger_collector = load_dm_ledger_collector(
+        DM_LEDGER_STATE_PATH, datetime.now(tz=timezone.utc)
+    )
 
     client = TelegramClient(session_name, api_id, api_hash)
     try:
         await connect_telegram(client, TELEGRAM_CONNECT_TIMEOUT_SECONDS)
         await ensure_telegram_authorized(client, session_name)
-        notifications, next_state = await collect_notifications(client, state)
+        notifications, next_state = await collect_notifications(
+            client, state, dm_ledger_collector
+        )
     finally:
         await client.disconnect()
 
@@ -768,6 +852,7 @@ async def run() -> int:
         if deleted_message_notes:
             logger.info(f"Deleted {len(deleted_message_notes)} unlinked message notes")
         save_state(STATE_PATH, next_state)
+        save_dm_ledger(DM_LEDGER_STATE_PATH, dm_ledger_collector)
         return 0
 
     for notification in notifications:
@@ -785,6 +870,7 @@ async def run() -> int:
         [notification.message for notification in notifications],
     )
     save_state(STATE_PATH, next_state)
+    save_dm_ledger(DM_LEDGER_STATE_PATH, dm_ledger_collector)
 
     logger.info("Processed Telegram notifications")
     return 0

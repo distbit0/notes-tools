@@ -47,6 +47,13 @@
 - signal-cli has no command that reports group mute state. The importer reads `mutedUntilTimestamp` (field 6 of the synced GroupV2Record) from signal-cli's local `account.db` read-only, and fails loudly when a group has no storage record. A signal-cli upgrade that changes this storage breaks group classification visibly, never silently.
 - Signal entries carry no URL: there is no web client, and `signal.me` links would put phone numbers in the notes and their gists.
 
+## The DM ledger keeps both sides of every DM
+
+- The notes only ever receive other people's messages that were still unread at a poll. So the Telegram and Signal importers also append every direct message, the user's own and read ones included, to `~/.local/share/notes-tools/dm-ledger/<source>.jsonl` (private, outside the vault). The vault's `scheduled-distill-assistant-chats` job reads it.
+- Telegram records inside the existing dialog loop, with the same session and process: the importer's session must never be opened elsewhere. The dialog list's newest message lets idle chats cost no request. A per-chat cursor in `~/.local/state/telegram-dm-ledger-state.json` also passes service messages such as calls, which are not recorded. A chat new to the ledger starts 7 days back. Bot chats are skipped; Saved Messages is kept. Text is as fetched; later Telegram edits are not tracked.
+- Signal records from the same archives the notifications use, including sync messages for the user's own sends and Note to Self, before the archives are marked processed. Edits become their own records flagged `edited`. Archives processed before 30 Nov 2026 were added once from their contents.
+- A retried run can append a message twice (the ledger write comes before the cursor or processed-archive save), so readers deduplicate by source, conversation and message id.
+
 ## X Chat encrypted DMs need their own collector
 
 - By November 2026, X's Direct Messages link opens X Chat, and many of its end-to-end encrypted messages never reach the legacy `dm/inbox_initial_state.json` inbox. For example, a contact's 27 Nov messages were visible only in X Chat. X mirrors many others into the legacy inbox under the same message id, with readable text.

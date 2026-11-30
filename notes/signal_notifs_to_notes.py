@@ -12,6 +12,7 @@ from typing import Any, Iterable
 
 from loguru import logger
 
+import dm_ledger
 from message_notif_logging import (
     MessageLogEntry,
     ReplyContext,
@@ -479,6 +480,71 @@ def build_entry(
     )
 
 
+def dm_ledger_records(
+    envelopes: list[dict[str, Any]], self_uuid: str
+) -> list[dict[str, Any]]:
+    """Both sides of every direct message in the envelopes, read or not."""
+    names = sender_names(envelopes)
+    records: list[dict[str, Any]] = []
+    for envelope in envelopes:
+        # The user's own messages arrive as sync messages from their other devices.
+        sent = (envelope.get("syncMessage") or {}).get("sentMessage")
+        if isinstance(sent, dict):
+            from_me, container, data_message = True, sent, sent
+            peer_uuid, author_uuid = sent.get("destinationUuid"), self_uuid
+            peer_number = sent.get("destinationNumber")
+        elif envelope.get("sourceUuid") != self_uuid:
+            from_me, container, data_message = False, envelope, envelope.get("dataMessage")
+            peer_uuid = author_uuid = envelope.get("sourceUuid")
+            peer_number = envelope.get("sourceNumber")
+        else:
+            continue
+        edit = container.get("editMessage")
+        if isinstance(edit, dict):
+            data_message = edit.get("dataMessage")
+        if (
+            not isinstance(data_message, dict)
+            or data_message.get("groupInfo")
+            or not has_content(data_message)
+        ):
+            continue
+        timestamp_ms = data_message.get("timestamp")
+        if not isinstance(peer_uuid, str) or not peer_uuid:
+            raise RuntimeError("Signal direct message is missing its conversation uuid")
+        if not isinstance(timestamp_ms, int) or timestamp_ms <= 0:
+            raise RuntimeError("Signal direct message is missing its timestamp")
+        conversation_name = (
+            "Note to Self"
+            if peer_uuid == self_uuid
+            else display_name(peer_uuid, names, self_uuid, peer_number)
+        )
+        quote = data_message.get("quote") or {}
+        records.append(
+            dm_ledger.ledger_record(
+                conversation_id=peer_uuid,
+                conversation_name=conversation_name,
+                message_id=signal_message_id(author_uuid, timestamp_ms),
+                timestamp_ms=timestamp_ms,
+                from_me=from_me,
+                sender_name=SELF_NAME if from_me else conversation_name,
+                text=render_mentions(
+                    data_message.get("message"),
+                    data_message.get("mentions") or [],
+                    names,
+                    self_uuid,
+                ),
+                reply_to_message_id=(
+                    signal_message_id(quote["authorUuid"], quote["id"])
+                    if isinstance(quote.get("authorUuid"), str)
+                    and isinstance(quote.get("id"), int)
+                    else None
+                ),
+                edited=isinstance(edit, dict),
+            )
+        )
+    return sorted(records, key=lambda record: record["timestamp_ms"])
+
+
 def collect_entries(
     envelopes: list[dict[str, Any]],
     account: SignalAccount,
@@ -516,7 +582,11 @@ def run() -> int:
         logger.error(str(capture.error))
 
     archives = unprocessed_archives(ARCHIVE_DIR, processed)
-    entries = collect_entries(read_envelopes(archives), account)
+    envelopes = read_envelopes(archives)
+    # Before notifications and the processed-archive state: a failure here
+    # retries the archives without repeating desktop notifications.
+    dm_ledger.append_records("signal", dm_ledger_records(envelopes, account.self_uuid))
+    entries = collect_entries(envelopes, account)
 
     if entries:
         for entry in entries:

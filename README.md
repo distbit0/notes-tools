@@ -18,9 +18,9 @@ The tables cover runnable entry points. The remaining Python and JavaScript file
 | `normalize_markdown_filenames.py` | Renames Markdown files to stable slugs and updates affected wikilinks. |
 | `open_chatgpt_conversations_in_brave.mjs` | Writes the qualifying URLs from its initial full scan oldest-first to a text file, then directly opens qualifying conversations from later incremental scans in Brave. Conversations still pending in the initial queue remain manual. An interrupted initial run can be recovered from an exact-title manifest in its state directory. |
 | `select_infolio_relevance_articles.py` | Selects a random sample from the top of a ranked Infolio article queue for scheduled analysis. |
-| `signal_notifs_to_notes.py` | Captures queued Signal envelopes through the archiving `signal_receive_capture.py`, then turns every unprocessed archive (including other agents' captures) into notes and desktop notifications for unread DMs, small unmuted groups, and mentions or replies. |
+| `signal_notifs_to_notes.py` | Captures queued Signal envelopes through the archiving `signal_receive_capture.py`, then turns every unprocessed archive (including other agents' captures) into notes and desktop notifications for unread DMs, small unmuted groups, and mentions or replies. Also appends both sides of every DM, read or not, to the private DM ledger (`dm_ledger.py`). |
 | `social_notifs_to_notes.py` | Collects X (mentions, legacy DMs and encrypted X Chat messages), LessWrong, and EthResearch notifications into the notes inbox, keeping only the latest entry per DM or private-message conversation. |
-| `telegram_notifs_to_notes.py` | Saves unread Telegram DMs, mentions, and selected small-group messages as notes and desktop notifications. |
+| `telegram_notifs_to_notes.py` | Saves unread Telegram DMs, mentions, and selected small-group messages as notes and desktop notifications. Also appends both sides of every non-bot DM, read or not, to the private DM ledger (`dm_ledger.py`). |
 
 ### `automation/`
 

@@ -305,3 +305,98 @@ def test_run_processes_archives_before_reporting_capture_failure(
         signal_notifs.run()
 
     assert "captured before outage" in inbox.read_text(encoding="utf-8")
+
+
+def sent_sync(timestamp_ms: int, text: str, destination_uuid: str = CONTACT_UUID, **fields) -> dict:
+    return {
+        "sourceUuid": SELF_UUID,
+        "sourceName": "Self",
+        "syncMessage": {
+            "sentMessage": {
+                "destination": "+10000000000",
+                "destinationNumber": "+10000000000",
+                "destinationUuid": destination_uuid,
+                "timestamp": timestamp_ms,
+                "message": text,
+                **fields,
+            }
+        },
+    }
+
+
+def test_dm_ledger_records_both_sides_of_dms_whether_read_or_not() -> None:
+    group_sent = sent_sync(5_000, "to the group", groupInfo={"groupId": SMALL_GROUP_ID})
+    sent_edit = {
+        "sourceUuid": SELF_UUID,
+        "syncMessage": {
+            "sentMessage": {
+                "destinationUuid": CONTACT_UUID,
+                "editMessage": {
+                    "targetSentTimestamp": 2_000,
+                    "dataMessage": {"timestamp": 6_000, "message": "my fixed reply"},
+                },
+            }
+        },
+    }
+    records = signal_notifs.dm_ledger_records(
+        [
+            envelope(1_000, "seen on phone"),
+            read_sync(CONTACT_UUID, 1_000),
+            sent_sync(2_000, "my reply", quote={"id": 1_000, "authorUuid": CONTACT_UUID}),
+            envelope(3_000, "group chatter", group_id=SMALL_GROUP_ID),
+            envelope(4_000, None, reaction={"emoji": "👍", "targetSentTimestamp": 2_000}),
+            group_sent,
+            sent_edit,
+            sent_sync(7_000, "reminder", destination_uuid=SELF_UUID),
+        ],
+        SELF_UUID,
+    )
+
+    assert [
+        (r["conversation_id"], r["conversation_name"], r["sender_name"], r["from_me"], r["text"], r["edited"])
+        for r in records
+    ] == [
+        (CONTACT_UUID, "Contact", "Contact", False, "seen on phone", False),
+        (CONTACT_UUID, "Contact", "me", True, "my reply", False),
+        (CONTACT_UUID, "Contact", "me", True, "my fixed reply", True),
+        (SELF_UUID, "Note to Self", "me", True, "reminder", False),
+    ]
+    assert records[0]["message_id"] == f"{CONTACT_UUID}:1000"
+    assert records[1]["message_id"] == f"{SELF_UUID}:2000"
+    assert records[1]["reply_to_message_id"] == f"{CONTACT_UUID}:1000"
+
+
+def test_run_appends_archived_dms_to_the_ledger_once(monkeypatch, tmp_path, private_dm_ledger_dir) -> None:
+    inbox = tmp_path / "inbox-index.md"
+    inbox.write_text("# Inbox\n", encoding="utf-8")
+    archive_dir = tmp_path / "archives"
+    archive_dir.mkdir()
+    (archive_dir / "signal-receive-1.jsonl").write_text(
+        "".join(
+            json.dumps({"envelope": item}) + "\n"
+            for item in (envelope(1_000, "hi"), read_sync(CONTACT_UUID, 1_000), sent_sync(2_000, "hey"))
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(signal_notifs, "NOTES_FILE", inbox)
+    monkeypatch.setattr(signal_notifs, "STATE_PATH", tmp_path / "state.json")
+    monkeypatch.setattr(signal_notifs, "ARCHIVE_DIR", archive_dir)
+    monkeypatch.setattr(signal_notifs, "LOG_PATH", tmp_path / "signal.log")
+    monkeypatch.setattr(signal_notifs, "load_signal_account", lambda: ACCOUNT)
+    monkeypatch.setattr(
+        signal_notifs,
+        "capture_signal_envelopes",
+        lambda _directory: signal_notifs.CaptureResult(None, RuntimeError("offline")),
+    )
+    monkeypatch.setattr(
+        signal_notifs, "send_persistent_desktop_notification", lambda **kwargs: None
+    )
+
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match="offline"):
+            signal_notifs.run()
+
+    ledger = (private_dm_ledger_dir / "signal.jsonl").read_text(encoding="utf-8").splitlines()
+    assert [json.loads(line)["text"] for line in ledger] == ["hi", "hey"]
+    # The read DM reaches the ledger but, as before, not the inbox.
+    assert "hi" not in inbox.read_text(encoding="utf-8")

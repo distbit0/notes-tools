@@ -800,3 +800,105 @@ def test_connect_telegram_fails_clearly_when_first_reply_never_arrives() -> None
     assert received_byte_count > 0
     assert 1 <= elapsed_seconds < 5
     assert not still_connected
+
+
+def ledger_message(message_id: int, timestamp_s: int, *, out: bool = False, text: str = "hi", reply_to: int | None = None):
+    return SimpleNamespace(
+        id=message_id,
+        out=out,
+        raw_text=text,
+        reply_to_msg_id=reply_to,
+        date=datetime.fromtimestamp(timestamp_s, tz=timezone.utc),
+    )
+
+
+class LedgerClient:
+    def __init__(self, messages_by_chat):
+        self.messages_by_chat = messages_by_chat
+        self.requests = []
+
+    async def iter_messages(self, entity, min_id=0):
+        self.requests.append((entity.id, min_id))
+        for message in sorted(self.messages_by_chat[entity.id], key=lambda m: -m.id):
+            if message.id > min_id:
+                yield message
+
+
+def ledger_dialog(entity, messages):
+    return SimpleNamespace(entity=entity, name=entity.first_name, is_user=True, message=max(messages, key=lambda m: m.id))
+
+
+def test_dm_ledger_records_both_sides_of_new_dms_and_skips_idle_chats_and_bots() -> None:
+    alice = telegram_notifs_to_notes.User(id=111, first_name="Alice")
+    bob = telegram_notifs_to_notes.User(id=222, first_name="Bob")
+    bot = telegram_notifs_to_notes.User(id=333, first_name="Bot", bot=True)
+    idle = telegram_notifs_to_notes.User(id=444, first_name="Idle")
+    call = MessageService(id=12, peer_id=PeerUser(111), date=datetime.fromtimestamp(1_500, tz=timezone.utc), action=MessageActionEmpty())
+    messages = {
+        # Alice is new to the ledger: only messages since the lookback start count.
+        111: [ledger_message(9, 500), ledger_message(10, 1_100), ledger_message(11, 1_200, out=True, text="my reply", reply_to=10), call],
+        # Bob was recorded through message 20.
+        222: [ledger_message(20, 900), ledger_message(21, 1_300, out=True)],
+        333: [ledger_message(30, 1_400)],
+        444: [ledger_message(40, 100)],
+    }
+    client = LedgerClient(messages)
+    collector = telegram_notifs_to_notes.DmLedgerCollector(latest_message_ids={"222": 20}, since_ms=1_000_000)
+
+    for entity in (alice, bob, bot, idle):
+        asyncio.run(collector.collect(client, ledger_dialog(entity, messages[entity.id]), entity))
+
+    assert [
+        (r["conversation_id"], r["message_id"], r["from_me"], r["sender_name"], r["text"], r["reply_to_message_id"])
+        for r in collector.records
+    ] == [
+        ("111", "10", False, "Alice", "hi", None),
+        ("111", "11", True, "me", "my reply", "10"),
+        ("222", "21", True, "me", "hi", None),
+    ]
+    # The call is not a message, but the cursor passes it so it is not fetched again.
+    assert collector.latest_message_ids == {"111": 12, "222": 21}
+    assert client.requests == [(111, 0), (222, 20)]
+
+    client.requests.clear()
+    asyncio.run(collector.collect(client, ledger_dialog(alice, messages[111]), alice))
+    assert client.requests == []
+
+
+def test_save_dm_ledger_appends_records_then_saves_cursors(tmp_path, private_dm_ledger_dir) -> None:
+    state_path = tmp_path / "ledger-state.json"
+    collector = telegram_notifs_to_notes.load_dm_ledger_collector(state_path, datetime.now(tz=timezone.utc))
+    collector.records.append({"conversation_id": "111", "message_id": "10"})
+    collector.latest_message_ids["111"] = 12
+
+    telegram_notifs_to_notes.save_dm_ledger(state_path, collector)
+
+    assert telegram_notifs_to_notes.load_dm_ledger_collector(state_path, datetime.now(tz=timezone.utc)).latest_message_ids == {"111": 12}
+    assert (private_dm_ledger_dir / "telegram.jsonl").read_text(encoding="utf-8").count("\n") == 1
+
+
+def test_collect_notifications_feeds_only_user_dialogs_to_the_dm_ledger() -> None:
+    alice = telegram_notifs_to_notes.User(id=111, first_name="Alice")
+    group = SimpleNamespace(id=555, title="Big", participants_count=400)
+    dialogs = [
+        SimpleNamespace(entity=alice, name="Alice", is_user=True, unread_count=0, unread_mentions_count=0, unread_mark=False),
+        SimpleNamespace(entity=group, name="Big", is_user=False, unread_count=0, unread_mentions_count=0, unread_mark=False, archived=False),
+    ]
+    seen = []
+
+    class Collector:
+        async def collect(self, _client, dialog, entity):
+            seen.append(entity.id)
+
+    class FakeClient:
+        async def iter_dialogs(self):
+            for dialog in dialogs:
+                yield dialog
+
+    original = telegram_notifs_to_notes.resolve_dialog_url
+    telegram_notifs_to_notes.resolve_dialog_url = resolve_dialog_url_stub
+    try:
+        asyncio.run(telegram_notifs_to_notes.collect_notifications(FakeClient(), telegram_notifs_to_notes.empty_state(), Collector()))
+    finally:
+        telegram_notifs_to_notes.resolve_dialog_url = original
+    assert seen == [111]
