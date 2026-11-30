@@ -689,19 +689,23 @@ def saveNotesFromMp3s():
     return textToAddToFile, processedMp3s
 
 
-def remove_duplicate_beginnings(text):
+def remove_duplicate_beginnings(text, first_added_line_index):
+    # Only added lines are dropped: an existing line may be an inbox item that
+    # triage has since given sub-notes, which would be left orphaned.
     lines = text.split("\n")
     stripped_lines = [line.strip() for line in lines]
-    result_lines = []
+    result_lines = lines[:first_added_line_index]
     allowedDuplicates = ["---", ""]
 
-    for i, line in enumerate(lines):
+    for i, line in enumerate(lines[first_added_line_index:], first_added_line_index):
         is_duplicate = False
         for j, other_line in enumerate(stripped_lines):
             differentIndex = i != j
-            sharedPrefix = other_line.startswith(line.strip())
+            sharedPrefix = other_line.startswith(stripped_lines[i])
             # only check earlier lines for exact matches, to avoid deleting all instances of a string present on multiple lines:
-            exactMatchOnLaterLine = other_line.lower() == line.lower() and j > i
+            exactMatchOnLaterLine = (
+                other_line.lower() == stripped_lines[i].lower() and j > i
+            )
             if differentIndex and sharedPrefix and not exactMatchOnLaterLine:
                 is_duplicate = True
                 break
@@ -721,8 +725,10 @@ def writeToFile(filePath, textToAddToFile):
     existingText = text.strip()
     if existingText.split("\n")[-1][0] == "#":
         existingText += "\n"
-    existingText += textToAddToFile
-    existingText = remove_duplicate_beginnings(existingText)
+    first_added_line_index = existingText.count("\n") + 1
+    existingText = remove_duplicate_beginnings(
+        existingText + textToAddToFile, first_added_line_index
+    )
     if existingText[-1] != "\n":
         existingText += "\n"
     if existingText.strip().split("\n")[-1][0] == "#":

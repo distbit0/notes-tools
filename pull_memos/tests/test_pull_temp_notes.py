@@ -557,6 +557,44 @@ def test_sync_keep_notes_writes_multi_line_note_as_one_inbox_list_item(
     assert pullTempNotes.load_keep_capture_ledger()["keep-note-1"] == note.text
 
 
+def test_sync_keep_notes_never_drops_an_existing_item_a_new_memo_extends(
+    notes_dir: Path,
+) -> None:
+    triaged_item = (
+        "# Notes\n\n- call mum about xmas\n"
+        "    - draft reply: [[artifacts/2026-11-30/reply-drafts]] (draft 1), not sent\n"
+    )
+    (notes_dir / "temp.md").write_text(triaged_item)
+    keep = FakeKeep(
+        [],
+        [
+            FakeKeepNote("call mum about xmas and new year", note_id="extends"),
+            FakeKeepNote("call mum about xmas", note_id="repeats"),
+            FakeKeepNote("call mum", note_id="begins"),
+        ],
+    )
+
+    run_keep_sync(keep, notes_dir)
+
+    # The memos that repeat or begin the item are dropped; their blank separators stay.
+    assert (notes_dir / "temp.md").read_text().rstrip() == (
+        triaged_item + "\n- call mum about xmas and new year"
+    )
+
+
+def test_write_to_file_keeps_one_of_two_identical_indented_added_lines(
+    tmp_path: Path,
+) -> None:
+    notes_path = tmp_path / "temp.md"
+    notes_path.write_text("# Notes\n")
+
+    pullTempNotes.writeToFile(
+        str(notes_path), "\n\n" + pullTempNotes.inbox_list_item("first\nsame\nsame")
+    )
+
+    assert notes_path.read_text() == "# Notes\n\n- first\n    same\n"
+
+
 def test_replace_saved_keep_text_only_matches_whole_lines(tmp_path: Path) -> None:
     notes_path = tmp_path / "temp.md"
     notes_path.write_text("a draft one follows\ndraft one\nsecond line\n")
