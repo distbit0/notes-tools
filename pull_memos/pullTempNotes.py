@@ -354,7 +354,7 @@ def route_keep_note(gnote):
         )
     if is_url_only_note:
         return KeepNoteRoute("temp", "\n".join(slack_urls))
-    return KeepNoteRoute("temp", noteText)
+    return KeepNoteRoute("temp", "\n".join(part for part in [noteTitle, noteText] if part))
 
 
 def build_keep_sync_plan(keep, capture_ledger):
@@ -372,6 +372,10 @@ def build_keep_sync_plan(keep, capture_ledger):
         route = route_keep_note(gnote)
         if route.url_action:
             url_actions.append(route.url_action)
+            continue
+        if not route.text:
+            # Recording it as captured would trash a note nothing was saved from.
+            logger.warning(f"Keep note {gnote.id} has no text to save; leaving it in Keep")
             continue
         logger.debug(
             f"Text from keep note {gnote.title.strip() or '[untitled]'}: {route.text}"
@@ -413,7 +417,12 @@ def apply_keep_note_edits(keep, capture_ledger, file_paths):
             del capture_ledger[note_id]
             continue
         route = route_keep_note(gnote)
-        if not route.text or route.text == saved_text:
+        # Records made before 30 Nov 2026 hold the body without the title. Keep
+        # purges trashed notes after 7 days, so this check can then go.
+        is_untitled_record = bool(saved_text) and (
+            route.text == f"{gnote.title.strip()}\n{saved_text}"
+        )
+        if not route.text or route.text == saved_text or is_untitled_record:
             continue
         file_path = file_paths[route.destination]
         saved_file_text = text_for_destination(route.destination, saved_text)

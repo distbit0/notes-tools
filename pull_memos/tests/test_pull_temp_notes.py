@@ -557,6 +557,53 @@ def test_sync_keep_notes_writes_multi_line_note_as_one_inbox_list_item(
     assert pullTempNotes.load_keep_capture_ledger()["keep-note-1"] == note.text
 
 
+def test_sync_keep_notes_saves_the_title_of_inbox_notes(notes_dir: Path) -> None:
+    title_only = FakeKeepNote("", "respond to james WhatsApp", note_id="title-only")
+    titled = FakeKeepNote("milk\neggs", "Groceries", note_id="titled")
+    keep = FakeKeep([], [title_only, titled])
+
+    run_keep_sync(keep, notes_dir)
+
+    assert (notes_dir / "temp.md").read_text() == (
+        "# Notes\n\n- respond to james WhatsApp\n\n- Groceries\n    milk\n    eggs\n"
+    )
+    assert title_only.trashed and titled.trashed
+
+
+def test_sync_keep_notes_leaves_a_note_with_no_text_to_save_in_keep(
+    notes_dir: Path,
+) -> None:
+    note = FakeKeepNote(
+        "https://example.com/page#:~:text=skip%20me", note_id="fragment-only"
+    )
+
+    run_keep_sync(FakeKeep([], [note]), notes_dir)
+
+    assert (notes_dir / "temp.md").read_text() == "# Notes\n"
+    assert pullTempNotes.load_keep_capture_ledger() == {}
+    assert not note.trashed
+
+
+def test_sync_keep_notes_matches_records_saved_without_the_title(
+    notes_dir: Path,
+) -> None:
+    # A titled note captured before titles were saved: its record and inbox item
+    # hold the body alone.
+    note = FakeKeepNote("milk\neggs", "Groceries", note_id="titled")
+    pullTempNotes.save_keep_capture_ledger({"titled": "milk\neggs"})
+    temp_notes_path = notes_dir / "temp.md"
+    temp_notes_path.write_text("# Notes\n\n- milk\n    eggs\n")
+
+    run_keep_sync(FakeKeep([], [note]), notes_dir)
+    assert temp_notes_path.read_text() == "# Notes\n\n- milk\n    eggs\n"
+
+    note.text = "milk\neggs\nbread"
+    run_keep_sync(FakeKeep([], [note]), notes_dir)
+    assert temp_notes_path.read_text() == (
+        "# Notes\n\n- Groceries\n    milk\n    eggs\n    bread\n"
+    )
+
+
 def test_sync_keep_notes_never_drops_an_existing_item_a_new_memo_extends(
     notes_dir: Path,
 ) -> None:
