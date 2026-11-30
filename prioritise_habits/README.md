@@ -13,7 +13,7 @@ This script prioritizes your due habits from a local JSON file. It does not call
 - Samples each due habit trigger time between 06:00 and 12:00 local time.
 - Writes ready habit names to enabled due outputs once their sampled trigger time has passed.
 - Can sample paragraph-like segments from a text file and transform them into fresh habit text with Codex.
-- Speaks ready habit names from cached Google Cloud or ElevenLabs MP3s, or plays a configured habit MP3 file, only when the default audio output is the configured XM6 Bluetooth device.
+- Speaks ready habit names from cached Google Cloud or ElevenLabs MP3s, or plays a configured habit MP3 file, only when the screen is unlocked and on and the default audio output is the configured XM6 Bluetooth device.
 
 ## Configuration
 
@@ -144,9 +144,13 @@ Desktop notifications are created with `notify-send` using critical urgency and 
 Text-to-speech uses cached Google Cloud or ElevenLabs MP3 files and decodes them with `ffmpeg` and plays them sequentially with native PipeWire `pw-play`, adding a short silent lead-in so Bluetooth outputs do not clip the first word.
 Google Cloud random selection uses its `GET /v1/voices` endpoint and the configured voice-name prefix. Without a configured ElevenLabs voice pool, random selection uses ElevenLabs' paginated `GET /v2/voices` endpoint.
 Habits can set `audioFile` to play a custom MP3 through the same gated audio channel instead of generating speech.
-Audio requires `wpctl`, `pw-play`, `ffmpeg`, and `busctl`. It only runs when `wpctl inspect @DEFAULT_AUDIO_SINK@` identifies an Audio/Sink using BlueZ with the exact configured Bluetooth address and a valid object serial. Playback targets that serial, with PipeWire fallback, reconnection, and target changes disabled (`node.dont-fallback`, `node.dont-reconnect`, and `node.dont-move`). See the [PipeWire property documentation](https://docs.pipewire.org/page_man_pipewire-props_7.html).
+Audio requires `wpctl`, `pw-play`, `ffmpeg`, `busctl`, and `xset`. It only runs when `wpctl inspect @DEFAULT_AUDIO_SINK@` identifies an Audio/Sink using BlueZ with the exact configured Bluetooth address and a valid object serial. Playback targets that serial, with PipeWire fallback, reconnection, and target changes disabled (`node.dont-fallback`, `node.dont-reconnect`, and `node.dont-move`). See the [PipeWire property documentation](https://docs.pipewire.org/page_man_pipewire-props_7.html).
 The default sink is checked every 50 ms plus inspection time during playback and between speech segments. A changed, missing, or unverifiable sink kills the player and decoder, and stops the batch. Inspection has a 500 ms timeout. PipeWire's routing restrictions prevent output from moving to another device while the monitor detects the change; audio already buffered in the headphones may finish draining.
 TTS is also deferred while the configured headphones' BlueZ media transport is already streaming from this laptop. If the XM6 is unavailable or a trigger is interrupted, that trigger stays pending for a later run and restarts from its first segment. Completed triggers remain delivered.
+
+TTS is likewise deferred while the screen is locked or off, so pending triggers play on a later run once the screen is unlocked. The lock check asks xfce4-screensaver over the session D-Bus (`GetActive`). An active screensaver counts as locked, because Xfce does not expose its password-lock state and leaves logind's `LockedHint` false while locked.
+The display check reads the DPMS state from `xset q` and requires `Monitor is On`. `DPMS is Disabled` (for example, in presentation mode) counts as on, because X cannot power the display down then.
+The check runs before each batch and before each trigger, so locking mid-batch lets the current trigger finish and stops the rest. If either state cannot be read, the run logs an error and plays nothing. Both checks need the cron GUI environment (`DISPLAY`, `XAUTHORITY`, `DBUS_SESSION_BUS_ADDRESS`).
 
 Run the script repeatedly during that window, for example from cron or another scheduler, if you want habits to appear throughout the morning instead of all at once.
 

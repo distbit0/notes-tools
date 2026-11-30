@@ -16,6 +16,7 @@
 ## Audio delivery is gated, not degraded
 
 - Habit audio is exclusively for the XM6 identified by its configured Bluetooth MAC address. A generic Bluetooth check is insufficient: the JBL Clip 5 must be rejected too. Losing the XM6 default sink cancels the current reminder and leaves it pending for replay, rather than continuing on another output. A missing custom audio file is an error and never falls back to generated speech or laptop speakers.
+- Habit audio plays only while the user is at the laptop: xfce4-screensaver inactive and the DPMS monitor on. Lock state comes from xfce4-screensaver `GetActive`, not logind's `LockedHint`, which stayed `no` through a 7-hour lock on 30 Nov 2026. DPMS alone is not enough either: the display reported `Monitor is On` throughout that lock. An unreadable state blocks audio, because playing to an absent user is the failure being prevented. A skipped trigger stays pending and plays on a later run once the screen is unlocked, rather than being dropped for that minute.
 - Playback-speed configuration applies only to generated TTS. Custom MP3 habit audio always plays at its native 1x speed.
 - Playback is sequential under a process lock because the every-minute scheduler can otherwise overlap long batches. Phone audio is paused once around the whole batch and resumed once afterward.
 - Project audio-control configuration comes from the ignored `.env`, and generated speech is cached locally to avoid repeated API spend.

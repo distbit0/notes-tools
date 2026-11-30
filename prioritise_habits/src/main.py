@@ -111,6 +111,11 @@ PHONE_AUDIO_CONTROL_STATES = {"pause", "play"}
 PHONE_AUDIO_PAUSE_SETTLE_DELAY_SECONDS = 2
 PHONE_AUDIO_RESUME_DELAY_SECONDS = 10
 BLUETOOTH_AUDIO_TRANSPORT_BUSY_STATES = {"active", "broadcasting", "pending"}
+SCREEN_STATE_TIMEOUT_SECONDS = 2
+XFCE_SCREENSAVER_ACTIVE_COMMAND = [
+    "busctl", "--user", "call", "org.xfce.ScreenSaver",
+    "/org/xfce/ScreenSaver", "org.xfce.ScreenSaver", "GetActive",
+]
 ACTIVE_HABIT_FIELD_ORDER = (
     "id",
     "name",
@@ -1434,7 +1439,59 @@ def send_phone_audio_control(trigger_url, state):
     logger.info(f"Sent phone audio {state} trigger")
 
 
+def run_screen_state_command(command):
+    try:
+        return subprocess.run(
+            command,
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=SCREEN_STATE_TIMEOUT_SECONDS,
+        ).stdout
+    except subprocess.CalledProcessError as error:
+        raise RuntimeError(f"{command[0]} failed: {error.stderr.strip()}") from error
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise RuntimeError(f"{command[0]} failed: {error}") from error
+
+
+def is_screen_unlocked_and_on():
+    # xfce4-screensaver exposes neither its password-lock state nor logind's
+    # LockedHint, so an active screensaver (locked or only blanked) counts as locked.
+    try:
+        screensaver_reply = run_screen_state_command(XFCE_SCREENSAVER_ACTIVE_COMMAND).strip()
+        if screensaver_reply == "b true":
+            logger.warning(
+                "Skipping TTS because the screen is locked or blanked by xfce4-screensaver"
+            )
+            return False
+        if screensaver_reply != "b false":
+            raise RuntimeError(f"unexpected xfce4-screensaver reply: {screensaver_reply}")
+        dpms_report = run_screen_state_command(["xset", "q"])
+    except RuntimeError as error:
+        logger.error(
+            f"Skipping TTS because the screen lock or display state is unknown: {error}"
+        )
+        return False
+    # X cannot power the display down while DPMS is disabled (e.g. presentation mode).
+    if re.search(r"^\s*DPMS is Disabled\s*$", dpms_report, re.MULTILINE):
+        return True
+    monitor_match = re.search(
+        r"^\s*Monitor is (On|Off|in Standby|in Suspend)\s*$", dpms_report, re.MULTILINE
+    )
+    if monitor_match is None:
+        logger.error(
+            "Skipping TTS because the display state is unknown: xset q reported no DPMS monitor state"
+        )
+        return False
+    if monitor_match.group(1) != "On":
+        logger.warning(f"Skipping TTS because the display is {monitor_match.group(1)}")
+        return False
+    return True
+
+
 def can_start_audio_habit_batch(headphones_mac):
+    if not is_screen_unlocked_and_on():
+        return False
     if not get_headphones_sink(headphones_mac):
         logger.warning(
             "Skipping TTS because the default audio output is not the configured XM6 headphones"
@@ -1506,6 +1563,8 @@ def speak_ready_habit_triggers(
                 logger.warning(
                     "Skipping TTS because the default audio output is not the configured XM6 headphones"
                 )
+                break
+            if not is_screen_unlocked_and_on():
                 break
             for segment_index, audio_path in enumerate(audio_paths):
                 if segment_index:

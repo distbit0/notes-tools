@@ -607,6 +607,7 @@ def test_custom_habit_audio_file_plays_without_generating_tts(monkeypatch):
     def fail_if_tts_is_requested(config, habit_text):
         raise AssertionError("custom audio habit should not request generated TTS")
 
+    monkeypatch.setattr("src.main.is_screen_unlocked_and_on", lambda: True)
     monkeypatch.setattr("src.main.get_headphones_sink", lambda mac: "211")
     monkeypatch.setattr(
         "src.main.is_headphones_audio_transport_busy", lambda mac: False
@@ -673,6 +674,7 @@ def test_text_to_speech_speaks_sequentially_and_stops_without_bluetooth(
         generated_text.append(habit_text)
         return audio_path
 
+    monkeypatch.setattr("src.main.is_screen_unlocked_and_on", lambda: True)
     monkeypatch.setattr(
         "src.main.get_headphones_sink",
         lambda mac: next(bluetooth_states),
@@ -726,6 +728,7 @@ def test_text_to_speech_pause_marker_splits_audio_and_waits_between_segments(
         generated_text.append(habit_text)
         return audio_path
 
+    monkeypatch.setattr("src.main.is_screen_unlocked_and_on", lambda: True)
     monkeypatch.setattr("src.main.get_headphones_sink", lambda mac: "211")
     monkeypatch.setattr(
         "src.main.is_headphones_audio_transport_busy", lambda mac: False
@@ -776,6 +779,7 @@ def test_phone_audio_is_paused_around_queued_tts_batch(tmp_path, monkeypatch):
     def fake_get_habit_audio_paths(config, item):
         return [tmp_path / f"{item['habit']['id']}.mp3"]
 
+    monkeypatch.setattr("src.main.is_screen_unlocked_and_on", lambda: True)
     monkeypatch.setattr("src.main.get_headphones_sink", lambda mac: "211")
     monkeypatch.setattr(
         "src.main.is_headphones_audio_transport_busy", lambda mac: False
@@ -943,6 +947,7 @@ def test_text_to_speech_waits_when_bluetooth_transport_is_busy(monkeypatch):
     def fail_if_audio_is_requested(config, habit_text):
         raise AssertionError("busy Bluetooth transport should keep TTS pending")
 
+    monkeypatch.setattr("src.main.is_screen_unlocked_and_on", lambda: True)
     monkeypatch.setattr("src.main.get_headphones_sink", lambda mac: "211")
     monkeypatch.setattr(
         "src.main.is_headphones_audio_transport_busy", lambda mac: True
