@@ -94,29 +94,60 @@ def replace_keyed_notification_lines(
     if not path.exists():
         raise FileNotFoundError(f"Notes file not found: {path}")
 
-    replacement_identities = lines_by_identity.keys()
-    replacement_digests = {
-        notification_identity_digest(identity) for identity in replacement_identities
+    identity_by_digest = {
+        notification_identity_digest(identity): identity
+        for identity in lines_by_identity
+    }
+
+    def replaced_identity(line: str) -> str | None:
+        marker = NOTIFICATION_IDENTITY_RE.search(line)
+        if marker and marker.group("digest") in identity_by_digest:
+            return identity_by_digest[marker.group("digest")]
+        if legacy_identity_for_line is not None:
+            legacy_identity = legacy_identity_for_line(line)
+            if legacy_identity in lines_by_identity:
+                return legacy_identity
+        return None
+
+    # Indented lines under a replaced entry (e.g. a draft-reply note added by
+    # triage) belong to it, so they move with it instead of being left behind
+    # under whatever item preceded the old entry.
+    existing_lines = path.read_text(encoding="utf-8").splitlines()
+    sub_lines_by_identity: dict[str, list[str]] = {
+        identity: [] for identity in lines_by_identity
     }
     retained_lines: list[str] = []
-    for line in path.read_text(encoding="utf-8").splitlines():
-        marker = NOTIFICATION_IDENTITY_RE.search(line)
-        if marker and marker.group("digest") in replacement_digests:
+    index = 0
+    while index < len(existing_lines):
+        identity = replaced_identity(existing_lines[index])
+        if identity is None:
+            retained_lines.append(existing_lines[index])
+            index += 1
             continue
-        if (
-            legacy_identity_for_line is not None
-            and legacy_identity_for_line(line) in replacement_identities
-        ):
-            continue
-        retained_lines.append(line)
+        block_end = index + 1
+        scan = index + 1
+        while scan < len(existing_lines):
+            if not existing_lines[scan].strip():
+                scan += 1
+            elif existing_lines[scan][0].isspace():
+                scan += 1
+                block_end = scan
+            else:
+                break
+        sub_lines_by_identity[identity].extend(existing_lines[index + 1 : block_end])
+        index = block_end
 
     while retained_lines and not retained_lines[-1].strip():
         retained_lines.pop()
 
     # Every inbox addition is a Markdown list item.
     rendered_lines = [
-        f"- {line} <!-- notif-identity:{notification_identity_digest(identity)} -->"
+        rendered
         for identity, line in lines_by_identity.items()
+        for rendered in (
+            f"- {line} <!-- notif-identity:{notification_identity_digest(identity)} -->",
+            *sub_lines_by_identity[identity],
+        )
     ]
     updated_text = (
         "\n".join(retained_lines)

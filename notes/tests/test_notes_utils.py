@@ -115,3 +115,88 @@ def test_send_persistent_desktop_notification_uses_hidden_url_body(
             "https://example.com/chat",
         ]
     ]
+
+
+def _keyed_line(identity: str, text: str) -> str:
+    digest = notes_utils.notification_identity_digest(identity)
+    return f"- {text} <!-- notif-identity:{digest} -->"
+
+
+def test_replace_keyed_notification_lines_moves_sub_lines_with_entry(
+    tmp_path: Path,
+) -> None:
+    inbox = tmp_path / "inbox.md"
+    inbox.write_text(
+        "\n".join(
+            [
+                "# inbox",
+                "",
+                "respond to james",
+                "  - blocked: couldn't read his message",
+                "",
+                _keyed_line("dad", "new notif: signal: Dad: old message"),
+                "  - draft reply: [[drafts]] (draft 1), not sent",
+                "",
+                "    - second note after a blank line",
+                "",
+                _keyed_line("alan", "new notif: telegram: Alan: old"),
+                "",
+                "- habit reminder",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    notes_utils.replace_keyed_notification_lines(
+        inbox,
+        {
+            "dad": "new notif: signal: Dad: new message",
+            "alan": "new notif: telegram: Alan: new",
+        },
+    )
+
+    assert inbox.read_text(encoding="utf-8") == "\n".join(
+        [
+            "# inbox",
+            "",
+            "respond to james",
+            "  - blocked: couldn't read his message",
+            "",
+            "",
+            "",
+            "- habit reminder",
+            "",
+            _keyed_line("dad", "new notif: signal: Dad: new message"),
+            "  - draft reply: [[drafts]] (draft 1), not sent",
+            "",
+            "    - second note after a blank line",
+            _keyed_line("alan", "new notif: telegram: Alan: new"),
+            "",
+            "",
+        ]
+    )
+
+
+def test_replace_keyed_notification_lines_moves_sub_lines_of_legacy_entry(
+    tmp_path: Path,
+) -> None:
+    inbox = tmp_path / "inbox.md"
+    inbox.write_text(
+        "new notif: legacy thread\n\tnote under legacy line\nnext item\n",
+        encoding="utf-8",
+    )
+
+    notes_utils.replace_keyed_notification_lines(
+        inbox,
+        {"thread": "new notif: newer message"},
+        legacy_identity_for_line=lambda line: (
+            "thread" if line.startswith("new notif: legacy") else None
+        ),
+    )
+
+    assert inbox.read_text(encoding="utf-8") == (
+        "next item\n\n"
+        + _keyed_line("thread", "new notif: newer message")
+        + "\n\tnote under legacy line\n\n"
+    )
