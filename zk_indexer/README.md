@@ -8,7 +8,7 @@ This script helps manage a Zettelkasten note collection by performing several ke
 2.  **List Markdown Files**: Identifies all `.md` files within the specified Zettelkasten directory.
 3.  **Wikilink Extraction**: Parses markdown files to find and extract `[[wikilinks]]`.
 4.  **Note Normalization**: Normalizes note names, typically by removing the `.md` extension, to ensure consistent referencing.
-5.  **Identify Unindexed Notes**: Compares the set of all top-level notes with those linked from any `*index.md` file. Each newly unindexed note gets a `note not in any index note: [[note]]` line appended to `inbox-index.md`. That line is itself an index link, so a note is reported once. Generated `msg - ` notes are ignored.
+5.  **Identify Unindexed Notes**: Compares the set of all top-level notes with those linked from any `*index.md` file. Each newly unindexed note gets a `- note not in any index note: [[note]]` line appended to `inbox-index.md`. That line is itself an index link, so a note is reported once. Generated `msg - ` notes are ignored.
 6.  **Index Agent-Created Notes**: Before reporting, `src/agent_notes.py` checks whether a Claude Code or Codex session created each unindexed note, and links those notes from the configured agent notes index instead of reporting them. See below.
 7.  **Tag Index Files**: Ensures that all files ending with `index.md` are tagged with `#index`. The tag is added after any YAML frontmatter if present, or at the beginning of the file otherwise.
 

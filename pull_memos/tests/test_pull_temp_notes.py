@@ -457,7 +457,7 @@ def test_sync_keep_notes_writes_raw_text_after_third_lineate_failure(
         str(tmp_path / "friends.md"),
         str(tmp_path / "urls.md"),
     )
-    assert temp_notes_path.read_text() == "existing\n\nhttps://example.com\n"
+    assert temp_notes_path.read_text() == "existing\n\n- https://example.com\n"
     assert retry_counts_path.read_text().strip() == "{}"
     assert events == ["trash", "sync"]
 
@@ -475,7 +475,7 @@ def test_sync_keep_notes_saves_new_note_at_once_and_only_once(
 
     temp_notes_path = notes_dir / "temp.md"
     run_keep_sync(keep, notes_dir)
-    assert temp_notes_path.read_text() == "# Notes\n\ndraft one\n"
+    assert temp_notes_path.read_text() == "# Notes\n\n- draft one\n"
 
     # Triaging the note out of the file must not bring it back on the next run.
     temp_notes_path.write_text("# Notes\n")
@@ -504,7 +504,7 @@ def test_sync_keep_notes_replaces_saved_text_with_later_edit_in_place(
     run_keep_sync(keep, notes_dir)
 
     assert temp_notes_path.read_text() == (
-        "# Notes\n\nedit from client that knows it is trashed\n\nlater note\n"
+        "# Notes\n\n- edit from client that knows it is trashed\n\nlater note\n"
     )
     assert pullTempNotes.load_keep_capture_ledger() == {
         "keep-note-1": "edit from client that knows it is trashed"
@@ -524,8 +524,37 @@ def test_sync_keep_notes_appends_edit_when_saved_text_has_left_the_file(
     run_keep_sync(keep, notes_dir)
 
     assert temp_notes_path.read_text() == (
-        "# Notes\n\ntriaged\n\nedit landed before trash\n"
+        "# Notes\n\ntriaged\n\n- edit landed before trash\n"
     )
+
+
+def test_sync_keep_notes_writes_multi_line_note_as_one_inbox_list_item(
+    notes_dir: Path,
+) -> None:
+    note = FakeKeepNote(
+        "in google contacts, set:\nmy birthday 28th feb\n\n- izzy 28th nov",
+        note_id="keep-note-1",
+    )
+    question = FakeKeepNote("qq why\nsecond line", note_id="keep-note-2")
+    listed_note = FakeKeepNote("- already a list item", note_id="keep-note-3")
+    keep = FakeKeep([], [note, question, listed_note])
+    run_keep_sync(keep, notes_dir)
+
+    assert (notes_dir / "temp.md").read_text() == (
+        "# Notes\n\n- in google contacts, set:\n    my birthday 28th feb\n\n"
+        "    - izzy 28th nov\n\n- already a list item\n"
+    )
+    assert (notes_dir / "writing.md").read_text() == "# Notes\n\nwhy\nsecond line\n"
+
+    # The ledger keeps the note's own text, so the edit still finds its item.
+    note.text = "in google contacts, set:\nmy birthday 28th feb"
+    run_keep_sync(keep, notes_dir)
+
+    assert (notes_dir / "temp.md").read_text() == (
+        "# Notes\n\n- in google contacts, set:\n    my birthday 28th feb\n\n"
+        "- already a list item\n"
+    )
+    assert pullTempNotes.load_keep_capture_ledger()["keep-note-1"] == note.text
 
 
 def test_replace_saved_keep_text_only_matches_whole_lines(tmp_path: Path) -> None:
@@ -549,7 +578,7 @@ def test_sync_keep_notes_keeps_saved_text_when_note_is_blanked(notes_dir: Path) 
     note.text = ""
     run_keep_sync(keep, notes_dir)
 
-    assert (notes_dir / "temp.md").read_text() == "# Notes\n\ndraft one\n"
+    assert (notes_dir / "temp.md").read_text() == "# Notes\n\n- draft one\n"
 
 
 def test_sync_keep_notes_forgets_note_keep_has_purged(notes_dir: Path) -> None:
@@ -580,7 +609,7 @@ def test_sync_keep_notes_appends_url_note_edit_without_rerunning_lineate(
 
     assert lineate_calls == [["https://example.com"]]
     assert (notes_dir / "temp.md").read_text() == (
-        "# Notes\n\nhttps://example.com worth reading\n"
+        "# Notes\n\n- https://example.com worth reading\n"
     )
 
 
@@ -1116,10 +1145,10 @@ def test_save_notes_from_mp3s_stops_when_openai_is_unreachable(
 @pytest.mark.parametrize(
     ("max_inbox_chars", "expected_inbox_text"),
     [
-        (100, "\n\ntext of chunk-00000"),
+        (100, "\n\n- text of chunk-00000"),
         (
             5,
-            "\n\nvoice transcript: "
+            "\n\n- voice transcript: "
             "[[voice-transcript-2026-09-14-my-recording-224]]",
         ),
     ],

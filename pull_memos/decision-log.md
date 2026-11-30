@@ -30,6 +30,8 @@
 
 - Leading `qq `, `ff `, and URL-only `ii ` markers route to writing ideas, friend ideas, and Infolio respectively before ordinary inbox handling.
 - Browser text-fragment URLs are discarded. URL-only Lineate work has a persisted finite retry count; exhaustion writes the real raw Keep text to notes and trashes the source instead of looping forever.
+- Each note or transcript goes into the inbox as one Markdown list item: `- ` before its first line and 4 spaces before each continuation line (the user asked on 30 Nov 2026 for every inbox addition to start with `- `). The writing and friends indexes get the text unchanged. The capture ledger keeps the unwrapped text and an edit finds its item by wrapping the saved text again, so comparing wrapped text would make every ledger note look edited. Notes captured before the change are unwrapped in the file, so an edit to one is appended rather than replaced.
+- `remove_duplicate_beginnings` compares every stripped line of the whole file, so a new `- ` item also drops when it is the beginning of an existing triaged `- ` item, and drops such an item when it extends it.
 
 ## Credentials
 

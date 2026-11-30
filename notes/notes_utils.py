@@ -113,8 +113,9 @@ def replace_keyed_notification_lines(
     while retained_lines and not retained_lines[-1].strip():
         retained_lines.pop()
 
+    # Every inbox addition is a Markdown list item.
     rendered_lines = [
-        f"{line} <!-- notif-identity:{notification_identity_digest(identity)} -->"
+        f"- {line} <!-- notif-identity:{notification_identity_digest(identity)} -->"
         for identity, line in lines_by_identity.items()
     ]
     updated_text = (

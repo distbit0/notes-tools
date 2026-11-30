@@ -139,8 +139,8 @@ def test_main_indexes_agent_notes_and_alerts_user_notes(vault_and_logs):
     for note in ("claude-note", "codex-note", "moved-artifact", "uncommitted-move", "uncommitted-claude-note"):
         assert f"- [[{note}]] (" in agent_index
     assert "- [[codex-note]] (codex, " in agent_index
-    alerts = {line for line in (vault / "inbox-index.md").read_text().splitlines() if line.startswith("note not in")}
-    assert alerts == {f"note not in any index note: [[{note}]]"
+    alerts = {line for line in (vault / "inbox-index.md").read_text().splitlines() if line.startswith("- note not in")}
+    assert alerts == {f"- note not in any index note: [[{note}]]"
                       for note in ("user-note", "overwritten-user-note", "reused-name")}
 
     main.main()
@@ -157,5 +157,5 @@ def test_detection_failure_still_alerts_every_unindexed_note(vault_and_logs, mon
 
     main.main()
 
-    assert "note not in any index note: [[note]]" in (vault / "inbox-index.md").read_text()
+    assert "\n- note not in any index note: [[note]]\n" in (vault / "inbox-index.md").read_text()
     assert reported == [("Agent-note detection failed", "RuntimeError: boom")]

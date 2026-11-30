@@ -199,7 +199,7 @@ def _prepare_final_unindexed_content(
         for normalized_note_name_to_add in newly_unindexed_to_add_normalized:
             original_stem_to_link = all_notes_data.get(normalized_note_name_to_add)
             if original_stem_to_link:
-                new_line_to_add = f"note not in any index note: [[{original_stem_to_link}]]"
+                new_line_to_add = f"- note not in any index note: [[{original_stem_to_link}]]"
                 added_lines_content.append(new_line_to_add)
                 logger.debug(f"Appending new unindexed note (normalized: '{normalized_note_name_to_add}', original: '{original_stem_to_link}') to content: {new_line_to_add}")
             else:

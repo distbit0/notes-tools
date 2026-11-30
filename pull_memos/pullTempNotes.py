@@ -240,6 +240,23 @@ def append_keep_note_text(existing_text, note_text):
     return existing_text + "\n\n" + note_text
 
 
+def inbox_list_item(text):
+    # Every inbox addition is one Markdown list item; continuation lines are
+    # indented so a multi-line note stays inside its item.
+    if not text.strip():
+        return ""
+    first_line, *continuation_lines = text.strip().split("\n")
+    if not first_line.startswith("- "):
+        first_line = f"- {first_line}"
+    indented_lines = [f"    {line}" if line else line for line in continuation_lines]
+    return "\n".join([first_line, *indented_lines])
+
+
+def text_for_destination(destination, text):
+    # The ledger keeps the note's own text; only the inbox wraps it.
+    return inbox_list_item(text) if destination == "temp" else text
+
+
 def strip_prefix(text, prefix_pattern):
     match = prefix_pattern.match(text)
     if not match:
@@ -328,7 +345,11 @@ def route_keep_note(gnote):
                 note_title=noteTitle,
                 raw_text=noteText,
                 lineate_urls=non_slack_urls,
-                success_text=(("\n\n" + "\n".join(slack_urls)) if slack_urls else ""),
+                success_text=(
+                    ("\n\n" + inbox_list_item("\n".join(slack_urls)))
+                    if slack_urls
+                    else ""
+                ),
             ),
         )
     if is_url_only_note:
@@ -356,7 +377,8 @@ def build_keep_sync_plan(keep, capture_ledger):
             f"Text from keep note {gnote.title.strip() or '[untitled]'}: {route.text}"
         )
         text_by_destination[route.destination] = append_keep_note_text(
-            text_by_destination[route.destination], route.text
+            text_by_destination[route.destination],
+            text_for_destination(route.destination, route.text),
         )
         saved_texts[gnote.id] = route.text
 
@@ -394,14 +416,18 @@ def apply_keep_note_edits(keep, capture_ledger, file_paths):
         if not route.text or route.text == saved_text:
             continue
         file_path = file_paths[route.destination]
-        if saved_text and replace_saved_keep_text(file_path, saved_text, route.text):
+        saved_file_text = text_for_destination(route.destination, saved_text)
+        current_file_text = text_for_destination(route.destination, route.text)
+        if saved_text and replace_saved_keep_text(
+            file_path, saved_file_text, current_file_text
+        ):
             logger.info(f"Updated Keep note {note_id} in {file_path} with its edits")
         else:
             logger.warning(
                 f"Saved text of Keep note {note_id} is not in {file_path}; "
                 "appending its edited text"
             )
-            writeToFile(file_path, "\n\n" + route.text)
+            writeToFile(file_path, "\n\n" + current_file_text)
         capture_ledger[note_id] = route.text
 
 
@@ -644,8 +670,8 @@ def saveNotesFromMp3s():
 
         if transcription_successful:
             if formatted_text:
-                textToAddToFile += "\n\n" + transcript_inbox_text(
-                    formatted_text, mp3File, config
+                textToAddToFile += "\n\n" + inbox_list_item(
+                    transcript_inbox_text(formatted_text, mp3File, config)
                 )
                 logger.debug(f"Transcription output for {fileName}: {formatted_text}")
         else:
@@ -757,7 +783,7 @@ def sync_keep_notes(
                 )
                 if should_fallback_to_raw_text:
                     deferred_keep_text = append_keep_note_text(
-                        deferred_keep_text, url_action.raw_text
+                        deferred_keep_text, inbox_list_item(url_action.raw_text)
                     )
                     capture_ledger[url_action.note.id] = url_action.raw_text
                 continue

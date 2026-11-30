@@ -58,12 +58,9 @@ def test_save_message_notifications_keeps_preview_and_reuses_conversation_note(
         [make_entry("100", "full first message, not just the preview", reply)],
     )
     first_inbox_text = inbox_path.read_text(encoding="utf-8")
-    inbox_path.write_text(
-        first_inbox_text.replace(first_lines[0], f"- {first_lines[0]}")
-        + first_lines[0]
-        + "\n\n",
-        encoding="utf-8",
-    )
+    assert f"\n- {first_lines[0]} <!-- notif-identity:" in first_inbox_text
+    # A line written before notifications were list items, with no identity marker.
+    inbox_path.write_text(first_inbox_text + first_lines[0] + "\n\n", encoding="utf-8")
     second_lines = save_message_notifications(
         inbox_path,
         tmp_path,
