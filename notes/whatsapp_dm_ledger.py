@@ -148,6 +148,8 @@ def collect_records(
                 from_me=bool(message["FromMe"]),
                 sender_name=SELF_NAME if message["FromMe"] else conversation_name,
                 text=message["Text"] or message["MediaCaption"] or None,
+                # wacli keeps only the latest text of an edited message.
+                edited=bool(message["Edited"]),
             )
         )
     next_state = {"cursor_ms": cursor_ms, "recorded": recorded}

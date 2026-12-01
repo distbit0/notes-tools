@@ -21,6 +21,7 @@ The tables cover runnable entry points. The remaining Python and JavaScript file
 | `signal_notifs_to_notes.py` | Captures queued Signal envelopes through the archiving `signal_receive_capture.py`, then turns every unprocessed archive (including other agents' captures) into notes and desktop notifications for unread DMs, small unmuted groups, and mentions or replies. Also appends both sides of every DM, read or not, to the private DM ledger (`dm_ledger.py`). |
 | `social_notifs_to_notes.py` | Collects X (mentions, legacy DMs and encrypted X Chat messages), LessWrong, and EthResearch notifications into the notes inbox, keeping only the latest entry per DM or private-message conversation. |
 | `telegram_notifs_to_notes.py` | Saves unread Telegram DMs, mentions, and selected small-group messages as notes and desktop notifications. Also appends both sides of every non-bot DM, read or not, to the private DM ledger (`dm_ledger.py`). |
+| `whatsapp_dm_ledger.py` | Syncs WhatsApp through the linked `wacli` client (`sync --once`, quiet presence), then reads with `wacli --read-only` and appends both sides of every one-to-one DM, read or not, to the private DM ledger (`dm_ledger.py`). It never sends; `/home/pimania/dev/misc/messaging/wacli_relink.py` re-links `wacli` by QR scan. |
 
 ### `automation/`
 

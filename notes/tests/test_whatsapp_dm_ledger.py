@@ -22,6 +22,7 @@ def message(
     caption: str = "",
     reaction_to: str = "",
     revoked: bool = False,
+    edited: bool = False,
 ) -> dict:
     """A message shaped like `wacli --json messages list` output."""
     timestamp = datetime(2026, 12, 1, tzinfo=timezone.utc) + timedelta(minutes=minute)
@@ -38,6 +39,7 @@ def message(
         "MediaCaption": caption,
         "ReactionToID": reaction_to,
         "Revoked": revoked,
+        "Edited": edited,
     }
 
 
@@ -48,7 +50,7 @@ def ms(minute: int) -> int:
 def test_records_both_sides_of_dms_and_skips_groups_reactions_and_empty_messages() -> None:
     messages = [
         message("A1", 1),
-        message("A2", 2, from_me=True, text="my reply"),
+        message("A2", 2, from_me=True, text="my reply", edited=True),
         message("L1", 3, chat="123456789@lid", name="Bob", text="", media_type="image", caption="look"),
         message("V1", 4, text="", media_type="ptt"),
         message("G1", 5, chat="1203630@g.us", name="Group"),
@@ -65,6 +67,7 @@ def test_records_both_sides_of_dms_and_skips_groups_reactions_and_empty_messages
         ("L1", False, "Bob", "look"),
         ("V1", False, "Alice", None),
     ]
+    assert [record["edited"] for record in records] == [False, True, False, False]
     assert records[2]["conversation_id"] == "123456789@lid"
     assert records[2]["conversation_name"] == "Bob"
     assert state["cursor_ms"] == ms(9)
