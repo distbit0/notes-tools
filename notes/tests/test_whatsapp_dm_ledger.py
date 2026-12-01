@@ -79,6 +79,19 @@ def test_records_both_sides_of_dms_and_skips_groups_reactions_and_empty_messages
     }
 
 
+def test_unnamed_chats_are_named_by_phone_number() -> None:
+    messages = [
+        message("U1", 1, chat="61400000002@s.whatsapp.net", name="61400000002@s.whatsapp.net"),
+        message("U2", 2, chat="99999@lid", name=""),
+    ]
+    records, _ = whatsapp_dm_ledger.collect_records(messages, {"cursor_ms": ms(0), "recorded": {}})
+
+    assert [(record["conversation_name"], record["sender_name"]) for record in records] == [
+        ("+61400000002", "+61400000002"),
+        ("99999@lid", "99999@lid"),
+    ]
+
+
 def test_overlap_rereads_skip_recorded_messages_and_keep_late_arrivals() -> None:
     _, state = whatsapp_dm_ledger.collect_records([message("A1", 10)], {"cursor_ms": ms(0), "recorded": {}})
 

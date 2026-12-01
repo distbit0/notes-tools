@@ -102,6 +102,15 @@ def has_content(message: dict[str, Any]) -> bool:
     )
 
 
+def conversation_name(message: dict[str, Any]) -> str:
+    # wacli names a chat by its JID when it knows no name; show the phone
+    # number then, as the Signal importer does.
+    user, _, server = message["ChatJID"].partition("@")
+    if message["ChatName"] in ("", message["ChatJID"]):
+        return f"+{user}" if server == "s.whatsapp.net" else message["ChatJID"]
+    return message["ChatName"]
+
+
 def load_state(path: Path, now: datetime) -> dict[str, Any]:
     if not path.exists():
         # The first read window then starts INITIAL_LOOKBACK back.
@@ -138,15 +147,15 @@ def collect_records(
         if key in recorded:
             continue
         recorded[key] = message_ms
-        conversation_name = message["ChatName"] or message["ChatJID"]
+        name = conversation_name(message)
         records.append(
             dm_ledger.ledger_record(
                 conversation_id=message["ChatJID"],
-                conversation_name=conversation_name,
+                conversation_name=name,
                 message_id=message["MsgID"],
                 timestamp_ms=message_ms,
                 from_me=bool(message["FromMe"]),
-                sender_name=SELF_NAME if message["FromMe"] else conversation_name,
+                sender_name=SELF_NAME if message["FromMe"] else name,
                 text=message["Text"] or message["MediaCaption"] or None,
                 # wacli keeps only the latest text of an edited message.
                 edited=bool(message["Edited"]),
