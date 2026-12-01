@@ -14,7 +14,7 @@ def message(
     msg_id: str,
     minute: int,
     *,
-    chat: str = "61400000001@s.whatsapp.net",
+    chat: str = "61491570156@s.whatsapp.net",
     name: str = "Alice",
     from_me: bool = False,
     text: str = "hi",
@@ -72,22 +72,22 @@ def test_records_both_sides_of_dms_and_skips_groups_reactions_and_empty_messages
     assert records[2]["conversation_name"] == "Bob"
     assert state["cursor_ms"] == ms(9)
     assert set(state["recorded"]) == {
-        "61400000001@s.whatsapp.net/A1",
-        "61400000001@s.whatsapp.net/A2",
+        "61491570156@s.whatsapp.net/A1",
+        "61491570156@s.whatsapp.net/A2",
         "123456789@lid/L1",
-        "61400000001@s.whatsapp.net/V1",
+        "61491570156@s.whatsapp.net/V1",
     }
 
 
 def test_unnamed_chats_are_named_by_phone_number() -> None:
     messages = [
-        message("U1", 1, chat="61400000002@s.whatsapp.net", name="61400000002@s.whatsapp.net"),
+        message("U1", 1, chat="61491570157@s.whatsapp.net", name="61491570157@s.whatsapp.net"),
         message("U2", 2, chat="99999@lid", name=""),
     ]
     records, _ = whatsapp_dm_ledger.collect_records(messages, {"cursor_ms": ms(0), "recorded": {}})
 
     assert [(record["conversation_name"], record["sender_name"]) for record in records] == [
-        ("+61400000002", "+61400000002"),
+        ("+61491570157", "+61491570157"),
         ("99999@lid", "99999@lid"),
     ]
 
