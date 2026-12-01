@@ -74,12 +74,12 @@ def response_json(response: requests.Response, operation: str) -> Any:
 
 
 class GermaneDatabase:
-    """Read-only access to Germane's Supabase REST API with the service-role key."""
+    """Read-only access to Germane's Supabase REST API with notes-tools' own secret key."""
 
-    def __init__(self, settings: GermaneSettings, service_role_key: str, session: requests.Session):
+    def __init__(self, settings: GermaneSettings, secret_key: str, session: requests.Session):
         self.settings = settings
         self.session = session
-        self.headers = {"apikey": service_role_key, "Authorization": f"Bearer {service_role_key}"}
+        self.headers = {"apikey": secret_key}  # Supabase secret keys go only in apikey, never as a Bearer token
 
     def rows(self, path: str, params: dict[str, str], body: dict[str, Any] | None = None) -> list[dict[str, Any]]:
         """Fetch every row, paging past the per-request cap. `params` must include a stable `order`."""
@@ -192,14 +192,14 @@ def parse_args() -> argparse.Namespace:
 def main() -> None:
     args = parse_args()
     settings = load_settings(args.config)
-    service_role_key = os.environ.get("GERMANE_SUPABASE_SERVICE_ROLE_KEY", "").strip()
-    if not service_role_key:
-        raise RuntimeError("GERMANE_SUPABASE_SERVICE_ROLE_KEY is not configured")
+    secret_key = os.environ.get("GERMANE_SUPABASE_SECRET_KEY", "").strip()
+    if not secret_key:
+        raise RuntimeError("GERMANE_SUPABASE_SECRET_KEY is not configured")
     if not args.seen_file.is_file():
         raise FileNotFoundError(f"Seen file {args.seen_file} does not exist; create it (it may be empty)")
 
     session = requests.Session()
-    candidates = GermaneDatabase(settings, service_role_key, session).candidates()
+    candidates = GermaneDatabase(settings, secret_key, session).candidates()
     ranked = rank_unseen(candidates, read_seen_article_ids(args.seen_file))
     batch = ranked[: settings.batch_size]
 

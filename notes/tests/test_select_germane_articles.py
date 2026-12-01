@@ -26,10 +26,10 @@ def settings():
 
 @pytest.fixture(scope="module")
 def live_candidates(settings):
-    service_role_key = os.environ.get("GERMANE_SUPABASE_SERVICE_ROLE_KEY", "").strip()
-    if not service_role_key:
-        pytest.skip("GERMANE_SUPABASE_SERVICE_ROLE_KEY is required for live Germane tests")
-    candidates = GermaneDatabase(settings, service_role_key, requests.Session()).candidates()
+    secret_key = os.environ.get("GERMANE_SUPABASE_SECRET_KEY", "").strip()
+    if not secret_key:
+        pytest.skip("GERMANE_SUPABASE_SECRET_KEY is required for live Germane tests")
+    candidates = GermaneDatabase(settings, secret_key, requests.Session()).candidates()
     if len(candidates) <= settings.batch_size:
         pytest.skip("The live Germane queue is too small to test skipping seen articles")
     return candidates
