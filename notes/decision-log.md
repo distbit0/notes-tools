@@ -60,6 +60,8 @@
 - Telegram records inside the existing dialog loop, with the same session and process: the importer's session must never be opened elsewhere. The dialog list's newest message lets idle chats cost no request. A per-chat cursor in `~/.local/state/telegram-dm-ledger-state.json` also passes service messages such as calls, which are not recorded. A chat new to the ledger starts 7 days back. Bot chats are skipped; Saved Messages is kept. Text is as fetched; later Telegram edits are not tracked.
 - Signal records from the same archives the notifications use, including sync messages for the user's own sends and Note to Self, before the archives are marked processed. Edits become their own records flagged `edited`. Archives processed before 30 Nov 2026 were added once from their contents.
 - A retried run can append a message twice (the ledger write comes before the cursor or processed-archive save), so readers deduplicate by source, conversation and message id.
+- WhatsApp DMs come only from `wacli` (`whatsapp_dm_ledger.py`): `wacli sync --once --presence-mode quiet`, then `wacli --read-only` reads. The user allows WhatsApp for reading only. On 1 Dec 2026 the user rejected reading WhatsApp Web's own storage in Brave as too hacky, even though it worked without a re-link: WhatsApp Web encrypts message rows in IndexedDB and only its internal modules decrypt them. `wacli --read-only` rejects `sync`, so the sync runs without it, and it has no send path.
+- wacli reads by timestamp only, and a message can arrive after newer ones. So each run re-reads two days behind its cursor and skips the chat and message ids it already recorded. A message that reaches wacli more than two days late is missed.
 
 ## X Chat encrypted DMs need their own collector
 
