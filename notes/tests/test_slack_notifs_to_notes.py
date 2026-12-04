@@ -95,6 +95,8 @@ class FakeSlack:
 
     @staticmethod
     def _window(messages: list[dict[str, Any]], params: dict[str, str]) -> list[dict[str, Any]]:
+        if "oldest" in params and Decimal(params["oldest"]) == 0:
+            raise RuntimeError("Slack conversations.history failed: invalid_ts_oldest")
         inclusive = params.get("inclusive") == "true"
         oldest = Decimal(params.get("oldest", "0"))
         latest = Decimal(params["latest"]) if "latest" in params else None
@@ -186,6 +188,21 @@ def test_unread_dm_messages_from_others_are_notified_once() -> None:
     # inbox line from coming back.
     again, _, _, _ = collect(fake, state, ledger_state)
     assert again == []
+
+
+def test_first_dm_in_a_never_opened_conversation_is_notified() -> None:
+    fake = FakeSlack()
+    fake.add_conversation(
+        "D0000ALICE",
+        [message("U0000ALICE", ts(100), "hello, first time writing")],
+        last_read="0000000000.000000",
+        partner="U0000ALICE",
+    )
+
+    notifications, records, _, _ = collect(fake)
+
+    assert [notification.label for notification in notifications] == ["Alice: hello, first time writing"]
+    assert [record["text"] for record in records] == ["hello, first time writing"]
 
 
 def test_bot_dms_and_muted_group_dms_are_skipped() -> None:

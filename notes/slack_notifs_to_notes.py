@@ -283,7 +283,11 @@ class SlackWorkspace:
         messages: list[dict[str, Any]] = []
         cursor = ""
         while True:
-            params = {"channel": channel_id, "oldest": oldest, "limit": "200"}
+            params = {"channel": channel_id, "limit": "200"}
+            # A never-opened DM's last_read is 0000000000.000000, which
+            # conversations.history rejects as invalid_ts_oldest.
+            if ts_value(oldest) > 0:
+                params["oldest"] = oldest
             if cursor:
                 params["cursor"] = cursor
             payload = self._call("conversations.history", params)
