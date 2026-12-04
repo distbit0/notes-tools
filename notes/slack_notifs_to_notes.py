@@ -419,7 +419,8 @@ def render_slack_text(text: str | None, workspace: SlackWorkspace) -> str | None
             return f"@{target[1:]}"
         if target.startswith("mailto:"):
             return label or target.removeprefix("mailto:")
-        if label and label != target:
+        # Slack labels bare links with the URL minus its scheme.
+        if label and label not in (target, re.sub(r"^https?://", "", target)):
             return f"{label} ({target})"
         return target
 
@@ -525,6 +526,16 @@ def collect_direct_messages(
     ledger_records: list[dict[str, Any]] = []
 
     for count in counts:
+        notify_after = latest_ts(count.last_read, state["dm"].get(count.channel_id))
+        fetch_after = notify_after
+        ledger_after = None
+        if count.is_im:
+            ledger_after = ledger_state.get(count.channel_id, ledger_since_ts)
+            fetch_after = min(notify_after, ledger_after, key=ts_value)
+        # Idle conversations cost no further request.
+        if ts_value(count.latest) <= ts_value(fetch_after):
+            continue
+
         partner_id = None
         if count.is_im:
             partner_id = partners.get(count.channel_id)
@@ -533,15 +544,6 @@ def collect_direct_messages(
             if workspace.user(partner_id).is_bot:
                 continue
         elif count.channel_id in muted:
-            continue
-
-        notify_after = latest_ts(count.last_read, state["dm"].get(count.channel_id))
-        fetch_after = notify_after
-        ledger_after = None
-        if count.is_im:
-            ledger_after = ledger_state.get(count.channel_id, ledger_since_ts)
-            fetch_after = min(notify_after, ledger_after, key=ts_value)
-        if ts_value(count.latest) <= ts_value(fetch_after):
             continue
 
         conversation = conversation_name(count, workspace, partner_id)

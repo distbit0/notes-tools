@@ -142,11 +142,11 @@ def test_render_slack_text_shows_what_people_see() -> None:
     text = (
         "<@U0000ALICE> see <#C000000GEN|general> and <#C000000GEN>, "
         "<!subteam^S1|@devs> <!here> <https://x.org|docs> <https://y.org> "
-        "<mailto:a@b.c|a@b.c> 1 &lt; 2 &amp;&amp; 3 &gt; 2"
+        "<https://z.org/a|z.org/a> <mailto:a@b.c|a@b.c> 1 &lt; 2 &amp;&amp; 3 &gt; 2"
     )
     assert slack.render_slack_text(text, workspace) == (
         "@Alice see #general and #general, @devs @here docs (https://x.org) "
-        "https://y.org a@b.c 1 < 2 && 3 > 2"
+        "https://y.org https://z.org/a a@b.c 1 < 2 && 3 > 2"
     )
 
 
