@@ -1,0 +1,321 @@
+import json
+from datetime import datetime, timezone
+from decimal import Decimal
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+import dm_ledger
+import slack_notifs_to_notes as slack
+
+
+DOMAIN = "example"
+SELF_ID = "U00000SELF"
+NOW = datetime(2026, 12, 4, 12, 0, tzinfo=timezone.utc)
+NOW_SECONDS = int(NOW.timestamp())
+
+
+def ts(seconds_before_now: int, micro: int = 0) -> str:
+    return f"{NOW_SECONDS - seconds_before_now}.{micro:06d}"
+
+
+class FakeSlack:
+    """Answers the read-only Web API methods the importer calls."""
+
+    def __init__(self) -> None:
+        self.users: dict[str, dict[str, Any]] = {
+            SELF_ID: {"name": "me", "profile": {"display_name": "Me"}},
+            "U0000ALICE": {"name": "alice", "profile": {"display_name": "Alice"}},
+            "U00000BOB0": {"name": "bob", "profile": {"display_name": "", "real_name": "Bob B"}},
+            "U000000BOT": {"name": "ci", "is_bot": True, "profile": {"display_name": "CI"}},
+        }
+        self.channels = {"C000000GEN": "general"}
+        self.ims: list[dict[str, str]] = []
+        self.mpims: list[dict[str, str]] = []
+        self.im_partners: dict[str, str] = {}
+        self.members: dict[str, list[str]] = {}
+        self.history: dict[str, list[dict[str, Any]]] = {}
+        self.threads: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        self.activity: list[dict[str, Any]] = []
+        self.muted: dict[str, Any] = {}
+        self.calls: list[tuple[str, dict[str, str]]] = []
+
+    def add_conversation(
+        self,
+        channel_id: str,
+        messages: list[dict[str, Any]],
+        *,
+        last_read: str,
+        partner: str | None = None,
+        members: list[str] | None = None,
+    ) -> None:
+        self.history[channel_id] = messages
+        latest = max((message["ts"] for message in messages), key=Decimal, default="0000000000.000000")
+        entry = {"id": channel_id, "last_read": last_read, "latest": latest}
+        if partner is not None:
+            self.ims.append(entry)
+            self.im_partners[channel_id] = partner
+        else:
+            self.mpims.append(entry)
+            self.members[channel_id] = members or []
+
+    def __call__(self, method: str, params: dict[str, str]) -> dict[str, Any]:
+        self.calls.append((method, params))
+        if method == "auth.test":
+            return {"ok": True, "url": f"https://{DOMAIN}.slack.com/", "user_id": SELF_ID}
+        if method == "client.counts":
+            return {"ok": True, "ims": self.ims, "mpims": self.mpims}
+        if method == "conversations.list":
+            return {
+                "ok": True,
+                "channels": [{"id": channel_id, "user": user} for channel_id, user in self.im_partners.items()],
+            }
+        if method == "users.prefs.get":
+            return {
+                "ok": True,
+                "prefs": {"all_notifications_prefs": json.dumps({"channels": self.muted, "global": {}})},
+            }
+        if method == "users.info":
+            return {"ok": True, "user": {"id": params["user"], **self.users[params["user"]]}}
+        if method == "conversations.info":
+            return {"ok": True, "channel": {"id": params["channel"], "name": self.channels[params["channel"]]}}
+        if method == "conversations.members":
+            return {"ok": True, "members": self.members[params["channel"]]}
+        if method == "conversations.history":
+            return {"ok": True, "messages": self._window(self.history[params["channel"]], params), "has_more": False}
+        if method == "conversations.replies":
+            thread = self.threads[(params["channel"], params["ts"])]
+            parent = [message for message in thread if message["ts"] == params["ts"]]
+            replies = [message for message in self._window(thread, params) if message["ts"] != params["ts"]]
+            return {"ok": True, "messages": parent + replies, "has_more": False}
+        if method == "activity.feed":
+            return {"ok": True, "items": self.activity}
+        raise AssertionError(f"Unexpected Slack method {method}")
+
+    @staticmethod
+    def _window(messages: list[dict[str, Any]], params: dict[str, str]) -> list[dict[str, Any]]:
+        inclusive = params.get("inclusive") == "true"
+        oldest = Decimal(params.get("oldest", "0"))
+        latest = Decimal(params["latest"]) if "latest" in params else None
+        selected = [
+            message
+            for message in messages
+            if (Decimal(message["ts"]) >= oldest if inclusive else Decimal(message["ts"]) > oldest)
+            and (latest is None or Decimal(message["ts"]) <= latest)
+        ]
+        return sorted(selected, key=lambda message: Decimal(message["ts"]), reverse=True)
+
+    def methods(self) -> list[str]:
+        return [method for method, _ in self.calls]
+
+
+def message(user: str, at: str, text: str, **extra: Any) -> dict[str, Any]:
+    return {"type": "message", "user": user, "ts": at, "text": text, **extra}
+
+
+def mention_item(channel: str, at: str, *, thread_ts: str | None = None, unread: bool = True) -> dict[str, Any]:
+    inner_message = {"channel": channel, "ts": at, "author_user_id": "U0000ALICE"}
+    if thread_ts is not None:
+        inner_message["thread_ts"] = thread_ts
+    return {"is_unread": unread, "feed_ts": at, "item": {"type": "at_user", "message": inner_message}}
+
+
+def collect(fake: FakeSlack, state=None, ledger_state=None):
+    state = state if state is not None else {"dm": {}, "mention": {}}
+    ledger_state = ledger_state if ledger_state is not None else {}
+    workspace = slack.SlackWorkspace(fake, DOMAIN)
+    notifications, records = slack.collect(workspace, state, ledger_state, NOW)
+    return notifications, records, state, ledger_state
+
+
+def test_extract_api_token() -> None:
+    page = '{"api_token":"xoxc-1-2-abc"} {"api_token":"xoxc-1-2-abc"}'
+    assert slack.extract_api_token(page) == "xoxc-1-2-abc"
+    assert slack.extract_api_token("<html>signed out</html>") is None
+    with pytest.raises(RuntimeError):
+        slack.extract_api_token('"api_token":"xoxc-1" "api_token":"xoxc-2"')
+
+
+def test_render_slack_text_shows_what_people_see() -> None:
+    workspace = slack.SlackWorkspace(FakeSlack(), DOMAIN)
+    text = (
+        "<@U0000ALICE> see <#C000000GEN|general> and <#C000000GEN>, "
+        "<!subteam^S1|@devs> <!here> <https://x.org|docs> <https://y.org> "
+        "<mailto:a@b.c|a@b.c> 1 &lt; 2 &amp;&amp; 3 &gt; 2"
+    )
+    assert slack.render_slack_text(text, workspace) == (
+        "@Alice see #general and #general, @devs @here docs (https://x.org) "
+        "https://y.org a@b.c 1 < 2 && 3 > 2"
+    )
+
+
+def test_message_url_links_thread_replies_into_their_thread() -> None:
+    assert slack.message_url(DOMAIN, "C1", "1700000000.000100", None) == (
+        "https://example.slack.com/archives/C1/p1700000000000100"
+    )
+    assert slack.message_url(DOMAIN, "C1", "1700000000.000200", "1700000000.000100") == (
+        "https://example.slack.com/archives/C1/p1700000000000200"
+        "?thread_ts=1700000000.000100&cid=C1"
+    )
+
+
+def test_unread_dm_messages_from_others_are_notified_once() -> None:
+    fake = FakeSlack()
+    fake.add_conversation(
+        "D0000ALICE",
+        [
+            message("U0000ALICE", ts(600), "already read"),
+            message(SELF_ID, ts(300), "my reply"),
+            message("U0000ALICE", ts(200), "are you free?"),
+            message("U0000ALICE", ts(100), "", subtype="channel_join"),
+        ],
+        last_read=ts(600),
+        partner="U0000ALICE",
+    )
+
+    notifications, _, state, ledger_state = collect(fake)
+
+    assert [notification.label for notification in notifications] == ["Alice: are you free?"]
+    entry = notifications[0].message
+    assert (entry.source, entry.kind, entry.conversation_name) == ("slack", "dm", "Alice")
+    assert entry.url == f"https://example.slack.com/archives/D0000ALICE/p{ts(200).replace('.', '')}"
+    assert state["dm"]["D0000ALICE"] == ts(100)
+
+    # Slack still says the messages are unread, but the cursor keeps a removed
+    # inbox line from coming back.
+    again, _, _, _ = collect(fake, state, ledger_state)
+    assert again == []
+
+
+def test_bot_dms_and_muted_group_dms_are_skipped() -> None:
+    fake = FakeSlack()
+    fake.add_conversation(
+        "D00000BOT0", [message("U000000BOT", ts(100), "build failed")], last_read=ts(900), partner="U000000BOT"
+    )
+    fake.add_conversation(
+        "G00000MUTE",
+        [message("U0000ALICE", ts(100), "lunch?")],
+        last_read=ts(900),
+        members=[SELF_ID, "U0000ALICE", "U00000BOB0"],
+    )
+    fake.muted = {"G00000MUTE": {"muted": True}}
+
+    notifications, records, _, _ = collect(fake)
+
+    assert notifications == []
+    assert records == []
+    assert "conversations.history" not in fake.methods()
+
+
+def test_unmuted_group_dm_is_named_after_its_other_members() -> None:
+    fake = FakeSlack()
+    fake.add_conversation(
+        "G000000GRP",
+        [message("U00000BOB0", ts(100), "plan?")],
+        last_read=ts(900),
+        members=[SELF_ID, "U0000ALICE", "U00000BOB0"],
+    )
+
+    notifications, records, _, _ = collect(fake)
+
+    assert [notification.label for notification in notifications] == ["Alice, Bob B | Bob B: plan?"]
+    assert notifications[0].message.kind == "group"
+    assert records == []
+
+
+def test_unread_mentions_include_thread_parent_and_skip_direct_and_read_ones() -> None:
+    fake = FakeSlack()
+    fake.add_conversation("D0000ALICE", [], last_read="0000000000.000000", partner="U0000ALICE")
+    parent = message("U00000BOB0", ts(5000), "proposal draft")
+    reply = message("U0000ALICE", ts(400), "<@U00000SELF> thoughts?", thread_ts=parent["ts"])
+    fake.threads[("C000000GEN", parent["ts"])] = [parent, reply]
+    fake.history["C000000GEN"] = [message("U0000ALICE", ts(3000), "<@U00000SELF> old")]
+    fake.activity = [
+        mention_item("C000000GEN", reply["ts"], thread_ts=parent["ts"]),
+        mention_item("C000000GEN", ts(3000), unread=False),
+        mention_item("D0000ALICE", ts(200)),
+    ]
+
+    notifications, _, state, ledger_state = collect(fake)
+
+    assert [notification.label for notification in notifications] == ["general | Alice: @@Me thoughts?"]
+    entry = notifications[0].message
+    assert (entry.kind, entry.conversation_id, entry.conversation_name) == ("mention", "C000000GEN", "general")
+    assert entry.reply.sender_name == "Bob B"
+    assert entry.reply.raw_text == "proposal draft"
+    assert "thread_ts=" in entry.url
+    assert state["mention"] == {"C000000GEN": reply["ts"]}
+
+    again, _, _, _ = collect(fake, state, ledger_state)
+    assert again == []
+
+
+def test_ledger_records_both_sides_of_recent_human_dms() -> None:
+    fake = FakeSlack()
+    fake.add_conversation(
+        "D0000ALICE",
+        [
+            message("U0000ALICE", ts(8 * 86400), "too old for a new chat"),
+            message("U0000ALICE", ts(3000), "hi"),
+            message(SELF_ID, ts(2000), "hello", thread_ts=ts(3000)),
+            message("U0000ALICE", ts(1000), "", subtype="channel_join"),
+        ],
+        last_read=ts(1000),
+        partner="U0000ALICE",
+    )
+
+    notifications, records, _, ledger_state = collect(fake)
+
+    assert notifications == []
+    assert [(record["text"], record["from_me"], record["sender_name"]) for record in records] == [
+        ("hi", False, "Alice"),
+        ("hello", True, "me"),
+    ]
+    assert records[1]["reply_to_message_id"] == ts(3000)
+    assert ledger_state == {"D0000ALICE": ts(1000)}
+
+    _, again, _, _ = collect(fake, ledger_state=ledger_state)
+    assert again == []
+
+
+class FakeSession:
+    def __init__(self, fake: FakeSlack) -> None:
+        self.call = fake
+
+
+def test_run_appends_inbox_line_and_message_note(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    notes_file = tmp_path / "inbox-index.md"
+    notes_file.write_text("# inbox\n\n- existing item\n", encoding="utf-8")
+    fake = FakeSlack()
+    fake.add_conversation(
+        "D0000ALICE", [message("U0000ALICE", ts(100), "ping")], last_read=ts(900), partner="U0000ALICE"
+    )
+    desktop_notifications: list[dict[str, Any]] = []
+    monkeypatch.setenv(slack.SLACK_WORKSPACE_DOMAIN_ENV, DOMAIN)
+    monkeypatch.setattr(slack, "NOTES_FILE", notes_file)
+    monkeypatch.setattr(slack, "LOG_PATH", tmp_path / "slack.log")
+    monkeypatch.setattr(slack, "STATE_PATH", tmp_path / "state.json")
+    monkeypatch.setattr(slack, "DM_LEDGER_STATE_PATH", tmp_path / "ledger-state.json")
+    monkeypatch.setattr(slack, "open_slack_session", lambda domain, now: FakeSession(fake))
+    monkeypatch.setattr(
+        slack, "send_persistent_desktop_notification", lambda **kwargs: desktop_notifications.append(kwargs)
+    )
+
+    assert slack.run() == 0
+
+    note_paths = list(tmp_path.glob("msg - Slack - Alice - *.md"))
+    assert len(note_paths) == 1
+    assert "ping" in note_paths[0].read_text(encoding="utf-8")
+    inbox_lines = [line for line in notes_file.read_text(encoding="utf-8").splitlines() if line]
+    assert inbox_lines[-1].startswith(
+        f"- new notif: slack: [Alice: ping](https://example.slack.com/archives/D0000ALICE/p{ts(100).replace('.', '')})"
+        f" [[{note_paths[0].stem}]] <!-- notif-identity:"
+    )
+    assert [notification["app_name"] for notification in desktop_notifications] == ["Slack"]
+    assert [record["text"] for record in map(json.loads, (dm_ledger.LEDGER_DIR / "slack.jsonl").read_text().splitlines())] == ["ping"]
+
+    # A removed inbox line stays removed on the next run.
+    notes_file.write_text("# inbox\n\n- existing item\n", encoding="utf-8")
+    assert slack.run() == 0
+    assert "new notif" not in notes_file.read_text(encoding="utf-8")

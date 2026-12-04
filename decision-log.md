@@ -1,5 +1,13 @@
 # Decision Log
 
+## Slack is read as the web client signed in through Brave
+
+- Date: 2026-12-04
+- Decision: `slack_notifs_to_notes.py` sends Brave's slack.com `d` cookie with the web client's `xoxc-` token, which every signed-in workspace page embeds. Each run fetches the token afresh from `/customize/emoji`, so nothing is stored. The workspace subdomain is in the ignored `.env`, not `config.json`, because this repository is public. Rejected: a Slack app with a user OAuth token, because creating one is visible to the workspace's admins and may need their approval.
+- Gotchas: `/ssb/redirect` also embeds the token but mints a desktop-app magic-login link on every load, so it is not used. The token works only with the `d` cookie. Brave caps that cookie at 180 days (see below), and it is not yet known whether Slack renews it. Workspace admins can also shorten sessions. Signing out of Slack in Brave ends access; the importer then fails, asking for a sign-in.
+- Unread state is Slack's own and is only read, never set: `client.counts` gives each DM's `last_read`, and `activity.feed` marks each mention `is_unread`, including mentions in thread replies, which conversation history omits. Both methods are undocumented web-client calls, so a Slack change breaks the pull visibly.
+- Scope: human one-to-one DMs, unmuted group DMs, and mentions of the user or a user group. It leaves out @channel/@here, thread replies without a mention, and bot or Slackbot DMs.
+
 ## Browser logins for social pulls lapse after 180 days
 
 - Date: 2026-11-30
