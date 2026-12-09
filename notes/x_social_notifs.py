@@ -672,9 +672,12 @@ class XChatEvent:
             raise RuntimeError("Unrecognised X Chat event layout") from exc
 
     @property
+    def is_message(self) -> bool:
+        return isinstance(self.detail.get(1), dict)
+
+    @property
     def is_encrypted_message(self) -> bool:
-        message = self.detail.get(1)
-        return isinstance(message, dict) and message.get(102) is True
+        return self.is_message and self.detail[1].get(102) is True
 
     @property
     def read_through_sequence_id(self) -> int | None:
@@ -792,9 +795,10 @@ def x_chat_ledger_records(
     legacy_message_ids: set[str],
     now_ms: int,
 ) -> list[dict[str, Any]]:
-    """DM ledger records of the encrypted X Chat messages that the legacy inbox
-    lacks: both sides of one-to-one chats and the user's own group messages.
-    Their text is encrypted, so it is not recorded."""
+    """DM ledger records of the X Chat messages that the legacy inbox lacks:
+    both sides of one-to-one chats and the user's own group messages. Only
+    their plaintext envelope is decoded (most are end-to-end encrypted), so
+    their text is not recorded."""
     detail = item["conversation_detail"]
     conversation_id = require_non_empty_string(
         detail.get("conversation_id"), field_name="X Chat conversation id"
@@ -813,9 +817,10 @@ def x_chat_ledger_records(
             continue
         update_state_cursor(state, "x_chat_ledger", cursor)
         from_me = event.sender_id == self_user_id
-        # Unencrypted and mirrored messages are recorded, with their text,
-        # from the legacy inbox.
-        if not event.is_encrypted_message or str(event.sequence_id) in legacy_message_ids:
+        # Messages mirrored into the legacy inbox are recorded from there, with
+        # their text. X Chat sets its encryption flag (field 102) false on some
+        # messages that never reach the legacy inbox, so the flag is not used.
+        if not event.is_message or str(event.sequence_id) in legacy_message_ids:
             continue
         if is_group and not from_me:
             continue

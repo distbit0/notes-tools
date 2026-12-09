@@ -579,12 +579,13 @@ def test_x_dm_ledger_records_both_sides_of_dms_and_own_group_messages() -> None:
     assert [r["message_id"] for r in again] == ["7"]
 
 
-def test_x_chat_ledger_records_encrypted_messages_missing_from_legacy() -> None:
+def test_x_chat_ledger_records_messages_missing_from_legacy() -> None:
     state = social_notif_common.empty_state()
     item = x_chat_item(
         [
             x_chat_message(10, X_CONTACT_ID),  # only visible in X Chat
             x_chat_message(20, X_SELF_ID),  # the user's reply, only in X Chat
+            x_chat_message(25, X_SELF_ID, encrypted=False),  # flagged unencrypted, yet only in X Chat
             x_chat_message(30, X_SELF_ID, encrypted=False),  # recorded from the legacy inbox
             x_chat_message(40, X_SELF_ID),  # mirrored into the legacy inbox
         ],
@@ -592,7 +593,7 @@ def test_x_chat_ledger_records_encrypted_messages_missing_from_legacy() -> None:
     )
     conversation_key = f"{X_CONTACT_ID}-{X_SELF_ID}"
 
-    records = x_social_notifs.x_chat_ledger_records(item, X_SELF_ID, state, {"40"}, now_ms=1_000)
+    records = x_social_notifs.x_chat_ledger_records(item, X_SELF_ID, state, {"30", "40"}, now_ms=1_000)
 
     assert [
         (r["conversation_type"], r["conversation_id"], r["conversation_name"], r["message_id"], r["timestamp_ms"], r["from_me"], r["sender_name"], r["text"])
@@ -600,7 +601,21 @@ def test_x_chat_ledger_records_encrypted_messages_missing_from_legacy() -> None:
     ] == [
         ("dm", conversation_key, "Contact", "10", 100, False, "Contact", None),
         ("dm", conversation_key, "Contact", "20", 200, True, "me", None),
+        ("dm", conversation_key, "Contact", "25", 250, True, "me", None),
     ]
     # The cursor passes the messages recorded from the legacy inbox too.
     assert state["x_chat_ledger"][conversation_key].item_id == "40"
-    assert x_social_notifs.x_chat_ledger_records(item, X_SELF_ID, state, {"40"}, now_ms=1_000) == []
+    assert x_social_notifs.x_chat_ledger_records(item, X_SELF_ID, state, {"30", "40"}, now_ms=1_000) == []
+
+
+def test_x_chat_ledger_keeps_only_the_users_own_group_messages() -> None:
+    item = x_chat_item([x_chat_message(10, X_CONTACT_ID), x_chat_message(20, X_SELF_ID)], read_through=0)
+    item["conversation_detail"]["conversation_id"] = "g123"
+
+    records = x_social_notifs.x_chat_ledger_records(
+        item, X_SELF_ID, social_notif_common.empty_state(), set(), now_ms=1_000
+    )
+
+    assert [(r["conversation_type"], r["conversation_id"], r["message_id"], r["from_me"]) for r in records] == [
+        ("group", "g123", "20", True)
+    ]

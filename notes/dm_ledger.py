@@ -23,7 +23,9 @@ Records written before 10 Dec 2026 lack `conversation_type`; they are all DMs.
 `msg-thread` and `Message ID`, or, for X, the conversation id in the inbox
 line's URL. `reply_to_message_id` is the message the user's message quoted or
 the thread it replied in. `text` is None for a message without text and for an
-end-to-end encrypted X Chat message, whose text only X's own client can read.
+X Chat message that the legacy X DM inbox does not mirror: the importer reads
+only X Chat's plaintext envelopes, since most X Chat messages are end-to-end
+encrypted with keys only X's own client holds.
 """
 from __future__ import annotations
 
