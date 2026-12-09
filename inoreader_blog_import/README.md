@@ -13,7 +13,9 @@ For each line that is a single URL (a leading `- ` is fine) and whose site the a
 
 Lines whose site is already followed are removed without subscribing. A line the run can't handle stays, with the reason appended as `[not imported: …]`; later runs skip it until that bracket is deleted. Lines that aren't a single URL (for example "blogs mentioned here: <url>") are annotated the same way, for a person to replace with the blogs' own URLs. Lines under a heading listed in `skip_sections` (`for dad`) are left alone. Pages that fail in ways that may be temporary are retried daily and annotated after `transient_failure_days`.
 
-Inoreader allows about 100 API writes (subscriptions) a day, shared with Germane's app; a run stops subscribing `zone2_reserve` short of the limit and leaves the remaining lines for the next day.
+Inoreader allows about 100 API writes (subscriptions) a day, shared with Germane's app; a run counts its writes, stops `zone2_reserve` short of the limit and leaves the remaining lines for the next day. If Inoreader refuses a write partway (another app used the quota), the run still removes the lines it handled.
+
+New subscriptions go into the Inoreader folder named by `folder` in `config.json` ("To sort"). Web feeds made through the web app land at the top level; the run moves them into that folder, and keeps any it couldn't move yet (daily limit) in `unfiled-web-feeds.json` under `state_dir` for the next run.
 
 `--dry-run` prints the plan without subscribing, making web feeds or editing the file.
 

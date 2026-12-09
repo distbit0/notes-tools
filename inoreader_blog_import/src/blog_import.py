@@ -18,6 +18,7 @@ finds on sites, leaves feedless sites waiting, and exits with status 2.
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import datetime
 import http.server
 import json
@@ -69,7 +70,8 @@ FEED_HOSTING_HOSTS = {
     "rss.beehiiv.com", "feeds.megaphone.fm", "rss.art19.com", "feeds.simplecast.com", "anchor.fm", "feeds.transistor.fm",
     "feeds.libsyn.com", "feeds.buzzsprout.com", "feed.podbean.com", "feeds.acast.com", "feeds.soundcloud.com", "rss.com",
     "omnycontent.com", "feeds.captivate.fm", "feeds.redcircle.com", "feeds.fireside.fm", "feeds.blubrry.com", "rss.app",
-    "feeds.substack.com", "politepol.com", "fetchrss.com", "rsshub.app", "feed43.com",
+    "feeds.substack.com", "api.substack.com", "feeds.podcastai.com", "rss2.flightcast.com", "politepol.com",
+    "fetchrss.com", "rsshub.app", "feed43.com",
 }
 LIST_MARKER = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+")
 # Pages that point at blogs without being one: a person has to expand them into the blogs' URLs.
@@ -107,6 +109,7 @@ class Discovery:
     transient: bool = False  # the failure may go away by itself
     feedless: bool = False  # the page loaded but has no usable feed: a web feed may stand in
     source: str = "the site"  # who found the feed
+    aliases: tuple[str, ...] = ()  # other URLs of the same site (a Substack custom domain's substack.com address)
 
 
 @dataclass(frozen=True)
@@ -366,7 +369,7 @@ def own_feed_on_shared_host(session: requests.Session, page_url: str, html: str)
         feed = parsed_feed(response)
         if feed is not None and site_key(feed.feed.get("link") or "") == site_key(page_url):
             return Discovery(feed_url=response.url, page_url=page_url)
-    return Discovery(page_url=page_url, reason=f"no feed of this author's own found on {bare_host(page_url)}; list the author's feed URL instead")
+    return Discovery(page_url=page_url, reason=f"{bare_host(page_url)} links no feed for this author alone, and web feeds aren't made on shared hosts")
 
 
 def discover_generic(session: requests.Session, url: str) -> Discovery:
@@ -474,6 +477,23 @@ def platform_feed(session: requests.Session, url: str) -> Discovery | None:
     return None
 
 
+SUBSTACK_ANALYTICS_CONFIG = re.compile(r'window\._analyticsConfig = JSON\.parse\("(.*?)"\)')
+SUBSTACK_SUBDOMAIN = re.compile(r'\\"subdomain\\":\\"([a-z0-9-]+)\\"')
+
+
+def substack_alias(session: requests.Session, url: str) -> str | None:
+    """A Substack publication on its own domain names its substack.com subdomain in the page's analytics
+    config; the account may follow it under either address. Other subdomains on the page belong to
+    recommended publications, so only the analytics config is read."""
+    try:
+        response = fetch(session, site_root(url))
+    except PageError:
+        return None
+    config = SUBSTACK_ANALYTICS_CONFIG.search(response.text)
+    subdomain = config and SUBSTACK_SUBDOMAIN.search(config.group(1))
+    return f"https://{subdomain.group(1)}.substack.com/" if subdomain else None
+
+
 def discover_feed(session: requests.Session, url: str, web: "InoreaderWeb | None" = None) -> Discovery:
     """Platform URLs first, then Inoreader's feed search, then the site's own feed links and common feed
     paths. A site with none of these comes back feedless, for a web feed."""
@@ -484,14 +504,21 @@ def discover_feed(session: requests.Session, url: str, web: "InoreaderWeb | None
         platform = platform_feed(session, url)
         if platform is not None:
             return platform
+        discovery = None
         if web is not None:
             for feed_url in web.search_feeds(url):
                 discovery = checked_search_result(session, feed_url, url)
                 if discovery is not None:
-                    return discovery
-        return discover_generic(session, url)
+                    break
+        discovery = discovery or discover_generic(session, url)
     except PageError as error:
         return Discovery(reason=error.reason, transient=error.transient)
+    page_host = bare_host(discovery.page_url or url)
+    if discovery.feed_url and not page_host.endswith("substack.com") and page_host not in SHARED_HOST_PATH_SEGMENTS:
+        alias = substack_alias(session, discovery.page_url or url)
+        if alias:
+            discovery = dataclasses.replace(discovery, aliases=(alias,))
+    return discovery
 
 
 # ---------------------------------------------------------------- Inoreader
@@ -499,6 +526,10 @@ def discover_feed(session: requests.Session, url: str, web: "InoreaderWeb | None
 
 class InoreaderError(Exception):
     pass
+
+
+class DailyLimitError(InoreaderError):
+    """The app's daily request quota is used up; it resets the next day."""
 
 
 class InoreaderClient:
@@ -578,11 +609,16 @@ class InoreaderClient:
     def _request(self, method: str, endpoint: str, **kwargs: Any) -> requests.Response:
         headers = {"Authorization": f"Bearer {self._access_token()}", "AppId": self.app_id, "AppKey": self.app_key}
         response = requests.request(method, f"{INOREADER_BASE_URL}/reader/api/0/{endpoint}", headers=headers, timeout=60, **kwargs)
+        # Count each write here too: write responses don't reliably carry the usage headers, and other
+        # apps on the same quota (Germane) write as well.
+        counted = (self.zone2_usage or 0) + 1 if method == "POST" else self.zone2_usage
         if "X-Reader-Zone2-Usage" in response.headers:
-            self.zone2_usage = int(response.headers["X-Reader-Zone2-Usage"])
+            self.zone2_usage = max(int(response.headers["X-Reader-Zone2-Usage"]), counted or 0)
             self.zone2_limit = int(response.headers["X-Reader-Zone2-Limit"])
+        else:
+            self.zone2_usage = counted
         if response.status_code == 429:
-            raise InoreaderError("Inoreader's daily API limit is reached")
+            raise DailyLimitError("Inoreader's daily API limit is reached")
         if response.status_code in (401, 403):
             raise InoreaderError(f"Inoreader refused the request (HTTP {response.status_code}): {response.text[:200]}; run `authorize` again")
         if response.status_code != 200:
@@ -742,67 +778,91 @@ def run(config: Config, client: InoreaderClient, dry_run: bool, web: "InoreaderW
     with ThreadPoolExecutor(DISCOVERY_WORKERS) as pool:
         discoveries = dict(zip(to_discover, pool.map(lambda url: discover(session, url, web), to_discover)))
 
-    for entry in entries:
-        if entry.url is None:
-            fail(entry, NEEDS_EXPANDING_REASON, transient=False)
-            continue
-        title = followed.match_site(entry.url)
-        discovery = discoveries.get(entry.url)
-        if title is None and discovery is not None:
-            title = (discovery.feed_url and followed.match_feed(discovery.feed_url)) or (discovery.page_url and followed.match_site(discovery.page_url)) or None
-        if title is not None:
-            failures.pop(entry.url, None)
-            removals.append(entry.raw)
-            report.already_followed.append((entry.raw, title))
-            continue
-        assert discovery is not None
-        if discovery.feedless:
-            page_url = discovery.page_url or entry.url
-            if web is None:
-                fail(entry, f"{discovery.reason}, and no web feed could be made: {web_problem}", transient=True)
-            elif dry_run:
-                report.subscribed.append((entry.raw, f"a web feed of {page_url} (dry run)"))
-            else:
-                try:
-                    web_feed = web.create_web_feed(page_url)
-                except WebFeedError as error:
-                    fail(entry, f"{discovery.reason}, and {error.reason}", error.transient)
-                    continue
-                succeed(entry, f"a web feed of {web_feed.page_url} (first posts: {'; '.join(web_feed.first_posts)})",
-                        Subscription(web_feed.page_url, web_feed.page_url, web_feed.title))
-                web_feed_pages.append(web_feed.page_url)
-            continue
-        if discovery.feed_url is None:
-            fail(entry, discovery.reason or "no feed found", discovery.transient)
-            continue
-        if dry_run:
-            succeed(entry, f"{discovery.feed_url} (found by {discovery.source}; dry run)", Subscription(discovery.feed_url, discovery.page_url or entry.url, discovery.feed_url))
-            continue
-        if client.writes_left() <= 0:
-            report.waiting.append((entry.raw, f"Inoreader's daily write limit is reached; feed {discovery.feed_url}"))
-            continue
-        if not client.subscribe(discovery.feed_url):
-            fail(entry, f"Inoreader would not add the feed {discovery.feed_url}", transient=False)
-            continue
-        succeed(entry, f"{discovery.feed_url} (found by {discovery.source})", Subscription(discovery.feed_url, discovery.page_url or entry.url, discovery.feed_url))
-
+    limit_reached = False
+    try:
+        for entry in entries:
+            if entry.url is None:
+                fail(entry, NEEDS_EXPANDING_REASON, transient=False)
+                continue
+            title = followed.match_site(entry.url)
+            discovery = discoveries.get(entry.url)
+            if title is None and discovery is not None:
+                title = ((discovery.feed_url and followed.match_feed(discovery.feed_url)) or (discovery.page_url and followed.match_site(discovery.page_url))
+                         or next(filter(None, map(followed.match_site, discovery.aliases)), None))
+            if title is not None:
+                failures.pop(entry.url, None)
+                removals.append(entry.raw)
+                report.already_followed.append((entry.raw, title))
+                continue
+            assert discovery is not None
+            if discovery.feedless:
+                page_url = discovery.page_url or entry.url
+                if web is None:
+                    fail(entry, f"{discovery.reason}, and no web feed could be made: {web_problem}", transient=True)
+                elif dry_run:
+                    report.subscribed.append((entry.raw, f"a web feed of {page_url} (dry run)"))
+                else:
+                    try:
+                        web_feed = web.create_web_feed(page_url)
+                    except WebFeedError as error:
+                        fail(entry, f"{discovery.reason}, and {error.reason}", error.transient)
+                        continue
+                    succeed(entry, f"a web feed of {web_feed.page_url} (first posts: {'; '.join(web_feed.first_posts)})",
+                            Subscription(web_feed.page_url, web_feed.page_url, web_feed.title))
+                    web_feed_pages.append(web_feed.page_url)
+                continue
+            if discovery.feed_url is None:
+                fail(entry, discovery.reason or "no feed found", discovery.transient)
+                continue
+            if dry_run:
+                succeed(entry, f"{discovery.feed_url} (found by {discovery.source}; dry run)", Subscription(discovery.feed_url, discovery.page_url or entry.url, discovery.feed_url))
+                continue
+            if limit_reached or client.writes_left() <= 0:
+                report.waiting.append((entry.raw, f"Inoreader's daily write limit is reached; feed {discovery.feed_url}"))
+                continue
+            try:
+                added = client.subscribe(discovery.feed_url)
+            except DailyLimitError:
+                limit_reached = True
+                report.waiting.append((entry.raw, f"Inoreader's daily write limit is reached; feed {discovery.feed_url}"))
+                continue
+            if not added:
+                fail(entry, f"Inoreader would not add the feed {discovery.feed_url}", transient=False)
+                continue
+            succeed(entry, f"{discovery.feed_url} (found by {discovery.source})", Subscription(discovery.feed_url, discovery.page_url or entry.url, discovery.feed_url))
+    finally:
+        # Save what was done even if Inoreader failed partway, so subscribed lines leave the file.
+        if not dry_run:
+            apply_file_changes(config.blogs_file, removals, annotations)
+            save_failures(failures_path, failures)
     if not dry_run:
-        apply_file_changes(config.blogs_file, removals, annotations)
-        save_failures(failures_path, failures)
-        file_web_feeds(client, web_feed_pages, report)
+        unfiled_path = config.state_dir / "unfiled-web-feeds.json"
+        unfiled = json.loads(unfiled_path.read_text()) if unfiled_path.exists() else []
+        unfiled = file_web_feeds(client, list(dict.fromkeys(unfiled + web_feed_pages)), report)
+        unfiled_path.write_text(json.dumps(unfiled, indent=1))
     return report
 
 
-def file_web_feeds(client: InoreaderClient, pages: list[str], report: RunReport) -> None:
-    """The web app files a new web feed at the top level; move this run's web feeds into the review
-    folder too, finding them in the subscription list by their page."""
+def file_web_feeds(client: InoreaderClient, pages: list[str], report: RunReport) -> list[str]:
+    """The web app files a new web feed at the top level; move the web feeds this tool made into the
+    review folder too, finding them in the subscription list by their page. Returns the pages whose
+    web feed could not be filed yet (daily write limit), to retry on the next run."""
     if not pages:
-        return
-    wanted = {feed_key(page) for page in pages}
+        return []
+    wanted = {feed_key(page): page for page in pages}
+    unfiled = []
     for subscription in client.subscriptions():
-        if subscription.stream_id.startswith("feed/webfeed://") and not subscription.folders and feed_key(subscription.html_url) in wanted:
-            if client.writes_left() <= 0 or not client.add_to_folder(subscription.stream_id):
-                report.waiting.append((subscription.html_url, "web feed made but not filed in the review folder"))
+        page = wanted.get(feed_key(subscription.html_url))
+        if page is None or not subscription.stream_id.startswith("feed/webfeed://") or subscription.folders:
+            continue
+        try:
+            filed = client.writes_left() > 0 and client.add_to_folder(subscription.stream_id)
+        except DailyLimitError:
+            filed = False
+        if not filed:
+            unfiled.append(page)
+            report.waiting.append((page, "web feed made; it goes into the review folder on a later run (daily write limit)"))
+    return unfiled
 
 
 def main(argv: list[str] | None = None) -> None:

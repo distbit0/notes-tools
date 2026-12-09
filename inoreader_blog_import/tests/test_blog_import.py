@@ -19,9 +19,10 @@ def make_config(tmp_path: Path, text: str) -> bi.Config:
 
 
 class StubClient:
-    def __init__(self, subscriptions: list[bi.Subscription], writes: int = 100):
+    def __init__(self, subscriptions: list[bi.Subscription], writes: int = 100, limit_after: int | None = None):
         self._subscriptions = subscriptions
         self.writes = writes
+        self.limit_after = limit_after  # Inoreader refuses writes after this many (another app used the quota)
         self.subscribed: list[str] = []
 
     def subscriptions(self) -> list[bi.Subscription]:
@@ -31,6 +32,8 @@ class StubClient:
         return self.writes - len(self.subscribed)
 
     def subscribe(self, feed_url: str) -> bool:
+        if self.limit_after is not None and len(self.subscribed) >= self.limit_after:
+            raise bi.DailyLimitError("Inoreader's daily API limit is reached")
         self.subscribed.append(feed_url)
         return True
 
@@ -208,3 +211,31 @@ def test_inoreader_search_results_are_parsed_from_follow_buttons():
     <button onclick="dialog('page2rss_dialog', { url : 'https:\\/\\/www.goodthoughts.blog\\/' });">Create Web feed</button>"""
     matches = bi.INOREADER_SEARCH_FEED.findall(html)
     assert [match.replace("\\/", "/") for match in matches] == ["https://www.goodthoughts.blog/feed"]
+
+
+def test_daily_limit_midway_keeps_file_edits(tmp_path):
+    """Inoreader refusing writes partway (its quota is shared) must not lose the lines already handled."""
+    config = make_config(tmp_path, "https://a.example/\nhttps://b.example/\nhttps://c.example/\n")
+    discoveries = {url: bi.Discovery(feed_url=url + "feed", page_url=url) for url in ("https://a.example/", "https://b.example/", "https://c.example/")}
+    client = StubClient([], limit_after=1)
+    report = bi.run(config, client, dry_run=False, discover=stub_discover(discoveries))
+    assert client.subscribed == ["https://a.example/feed"]
+    assert config.blogs_file.read_text() == "https://b.example/\nhttps://c.example/\n"
+    assert [raw for raw, _ in report.waiting] == ["https://b.example/", "https://c.example/"]
+
+
+def test_substack_custom_domain_followed_under_its_substack_address(tmp_path):
+    config = make_config(tmp_path, "https://www.goodthoughts.blog/\n")
+    followed = [bi.Subscription("https://rychappell.substack.com/feed", "https://rychappell.substack.com/", "Good Thoughts")]
+    discoveries = {"https://www.goodthoughts.blog/": bi.Discovery(feed_url="https://www.goodthoughts.blog/feed", page_url="https://www.goodthoughts.blog/",
+                                                                  aliases=("https://rychappell.substack.com/",))}
+    client = StubClient(followed)
+    report = bi.run(config, client, dry_run=False, discover=stub_discover(discoveries))
+    assert client.subscribed == [] and report.already_followed == [("https://www.goodthoughts.blog/", "Good Thoughts")]
+
+
+def test_substack_alias_reads_only_the_publications_own_subdomain():
+    page = ('<script>window._preloads = {"subdomain":"recommended"}</script>'
+            '<script>window._analyticsConfig = JSON.parse("{\\"properties\\":{\\"subdomain\\":\\"rychappell\\"}}")</script>')
+    config = bi.SUBSTACK_ANALYTICS_CONFIG.search(page)
+    assert bi.SUBSTACK_SUBDOMAIN.search(config.group(1)).group(1) == "rychappell"
