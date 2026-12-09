@@ -4,6 +4,7 @@
 
 - The old Infolio selector sampled 10 of the top 30 and kept returning the same articles. The cause is that Germane's `all` view score saturates: its liked/read multiplier is clamped at 10, so all 1,244 unread articles scored exactly 10. The order was then the RPC's arbitrary row order.
 - `select_germane_articles.py` keeps the view score as the primary key (the user's own gates and adjustments), breaks ties by the raw `novelty` tag score and then by newest import, and skips articles listed in the job's seen file, which lives in the notes repo beside the skill.
+- Batches are capped per topic (user's decision, 10 Dec 2026). The view ranks whole topics above others, so two straight runs drew 18 of 20 articles from the consciousness cluster. An article's topic is its highest-scoring normal tag other than the rank tag; any new normal tag therefore counts as a topic unless it is the rank tag. The cap is strict: a batch can come up short once the unread queue covers fewer topics.
 - Article text comes from Germane's public document endpoint (`/functions/v1/api/public/l/<id>`), the same source the `/l/` pages render. Listing the queue still uses service-role PostgREST, because the edge API lists views only for a signed-in user's token.
 - PostgREST returns at most 1,000 rows per request and ignores the `Range` header on POST RPC calls, so paging uses `limit`/`offset` with a stable `order`.
 

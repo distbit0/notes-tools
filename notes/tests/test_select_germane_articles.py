@@ -13,6 +13,7 @@ from select_germane_articles import (
     lineate_public_id,
     load_settings,
     rank_unseen,
+    select_batch,
 )
 
 
@@ -55,6 +56,31 @@ def test_seen_articles_are_skipped_and_the_rest_stay_in_alignment_order(settings
     keys = [ranking_key(candidate) for candidate in second_ranking]
     assert keys == sorted(keys, reverse=True)
     assert ranking_key(first_batch[-1]) >= ranking_key(second_ranking[0])
+
+
+def test_batch_caps_each_topic_and_otherwise_follows_the_ranking(settings, live_candidates) -> None:
+    ranked = rank_unseen(live_candidates, set())
+    cap = settings.topic_cap_per_batch
+
+    batch = select_batch(ranked, settings.batch_size, cap)
+
+    assert len(batch) == settings.batch_size
+    topic_counts = {}
+    for candidate in batch:
+        topic_counts[candidate.topic] = topic_counts.get(candidate.topic, 0) + 1
+    assert max(topic_counts.values()) <= cap
+    positions = [ranked.index(candidate) for candidate in batch]
+    assert positions == sorted(positions)
+    batch_ids = {candidate.article_id for candidate in batch}
+    passed_over = [candidate for candidate in ranked[: positions[-1]] if candidate.article_id not in batch_ids]
+    assert all(topic_counts.get(candidate.topic, 0) == cap for candidate in passed_over)
+
+
+def test_topics_exclude_the_rank_tag_and_span_enough_tags_to_fill_a_batch(settings, live_candidates) -> None:
+    topics = {candidate.topic for candidate in live_candidates}
+
+    assert settings.rank_tag not in topics
+    assert len(topics - {None}) > settings.batch_size // settings.topic_cap_per_batch
 
 
 def test_top_candidate_text_comes_from_its_lineate_document(settings, live_candidates) -> None:

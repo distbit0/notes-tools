@@ -8,6 +8,7 @@
     "viewSlug": "all",
     "queueFilter": "unread",
     "rankTag": "novelty",
-    "batchSize": 10
+    "batchSize": 10,
+    "topicCapPerBatch": 2
   }
 }

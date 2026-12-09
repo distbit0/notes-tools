@@ -6,6 +6,10 @@ That score saturates at 10 for most of the queue, so ties are broken by one tag'
 (for the insight search, `novelty`) and then by import time, newest first. Articles listed in the
 seen file are skipped, and the articles saved by a run are appended to it, so every run reads
 articles no earlier run has read.
+
+The view ranks whole topics above others, so a plain top-N batch can be one topic. Each article's
+topic is its highest-scoring tag other than the rank tag, and a batch is filled in ranked order
+with at most `topicCapPerBatch` articles per topic. Capped articles stay unseen for later runs.
 """
 from __future__ import annotations
 
@@ -36,6 +40,7 @@ class GermaneSettings:
     queue_filter: str
     rank_tag: str
     batch_size: int
+    topic_cap_per_batch: int
 
 
 @dataclass(frozen=True)
@@ -45,6 +50,7 @@ class Candidate:
     lineate_url: str
     view_score: float
     rank_tag_score: int | None
+    topic: str | None  # None until Germane has scored the article's topic tags
     imported_at: str
 
 
@@ -59,11 +65,13 @@ def load_settings(config_path: Path) -> GermaneSettings:
         queue_filter=str(raw.get("queueFilter", "")),
         rank_tag=str(raw.get("rankTag", "")),
         batch_size=raw.get("batchSize"),
+        topic_cap_per_batch=raw.get("topicCapPerBatch"),
     )
     if not all([settings.supabase_url, settings.owner_user_id, settings.view_slug, settings.queue_filter, settings.rank_tag]):
         raise ValueError("germaneArticles needs supabaseUrl, ownerUserId, viewSlug, queueFilter and rankTag")
-    if not isinstance(settings.batch_size, int) or settings.batch_size < 1:
-        raise ValueError("germaneArticles.batchSize must be a positive integer")
+    for field, value in (("batchSize", settings.batch_size), ("topicCapPerBatch", settings.topic_cap_per_batch)):
+        if not isinstance(value, int) or value < 1:
+            raise ValueError(f"germaneArticles.{field} must be a positive integer")
     return settings
 
 
@@ -106,34 +114,42 @@ class GermaneDatabase:
         settings = self.settings
         owner_filter = f"eq.{settings.owner_user_id}"
         view_id = self.single_id("views", {"slug": f"eq.{settings.view_slug}"})
-        rank_tag_id = self.single_id("tags", {"name": f"eq.{settings.rank_tag}", "kind": "eq.normal"})
+        tag_names = {
+            row["id"]: row["name"]
+            for row in self.rows("tags", {"select": "id,name", "owner_id": owner_filter, "kind": "eq.normal", "order": "id"})
+        }
+        if settings.rank_tag not in tag_names.values():
+            raise RuntimeError(f"Germane has no normal tag named {settings.rank_tag!r}")
         queue_rows = self.rows(
             "rpc/get_view_candidates",
             {"select": "article_id,title,lineate_url,weighted_score", "order": "article_id"},
             {"target_view_id": view_id, "target_owner_id": settings.owner_user_id, "queue_filter": settings.queue_filter},
         )
-        rank_tag_scores = {
-            row["article_id"]: row["score"]
-            for row in self.rows("article_tag_scores", {
-                "select": "article_id,score", "owner_id": owner_filter, "tag_id": f"eq.{rank_tag_id}",
-                "status": "eq.scored", "order": "article_id",
-            })
-        }
+        tag_scores: dict[str, dict[str, int]] = {}
+        for row in self.rows("article_tag_scores", {
+            "select": "article_id,tag_id,score", "owner_id": owner_filter, "status": "eq.scored", "order": "article_id,tag_id",
+        }):
+            if row["tag_id"] in tag_names:
+                tag_scores.setdefault(row["article_id"], {})[tag_names[row["tag_id"]]] = row["score"]
         imported_at = {
             row["id"]: row["imported_at"]
             for row in self.rows("articles", {"select": "id,imported_at", "owner_id": owner_filter, "order": "id"})
         }
-        return [
-            Candidate(
+        candidates = []
+        for row in queue_rows:
+            scores = tag_scores.get(row["article_id"], {})
+            topic_scores = {tag: score for tag, score in scores.items() if tag != settings.rank_tag}
+            candidates.append(Candidate(
                 article_id=row["article_id"],
                 title=row["title"],
                 lineate_url=row["lineate_url"],
                 view_score=float(row["weighted_score"]),
-                rank_tag_score=rank_tag_scores.get(row["article_id"]),
+                rank_tag_score=scores.get(settings.rank_tag),
+                # Highest-scoring topic tag; equal scores go to the alphabetically first tag.
+                topic=min(topic_scores, key=lambda tag: (-topic_scores[tag], tag)) if topic_scores else None,
                 imported_at=imported_at[row["article_id"]],
-            )
-            for row in queue_rows
-        ]
+            ))
+        return candidates
 
 
 def rank_unseen(candidates: Iterable[Candidate], seen_article_ids: set[str]) -> list[Candidate]:
@@ -147,6 +163,22 @@ def rank_unseen(candidates: Iterable[Candidate], seen_article_ids: set[str]) -> 
         ),
         reverse=True,
     )
+
+
+def select_batch(ranked: Iterable[Candidate], batch_size: int, topic_cap: int) -> list[Candidate]:
+    """The first `batch_size` ranked candidates, skipping any whose topic already has `topic_cap` in the batch.
+
+    Articles not yet topic-scored share one group (topic None), capped like a topic.
+    """
+    batch: list[Candidate] = []
+    per_topic: dict[str | None, int] = {}
+    for candidate in ranked:
+        if len(batch) == batch_size:
+            break
+        if per_topic.get(candidate.topic, 0) < topic_cap:
+            batch.append(candidate)
+            per_topic[candidate.topic] = per_topic.get(candidate.topic, 0) + 1
+    return batch
 
 
 def lineate_public_id(lineate_url: str) -> str:
@@ -170,7 +202,8 @@ def article_markdown(candidate: Candidate, rank_tag: str, document: dict[str, An
     return "\n\n".join([
         f"# {document['title']}",
         f"Lineate: {candidate.lineate_url}  \nSource: {document['source_url']}  \n"
-        f"Imported {candidate.imported_at[:10]}; view score {candidate.view_score:g}; {rank_tag} {candidate.rank_tag_score}",
+        f"Imported {candidate.imported_at[:10]}; view score {candidate.view_score:g}; {rank_tag} {candidate.rank_tag_score}; "
+        f"topic {candidate.topic}",
         section("Highlights", "highlights_markdown"),
         section("Summary", "summary_markdown"),
         section("Full text", "full_markdown"),
@@ -201,7 +234,7 @@ def main() -> None:
     session = requests.Session()
     candidates = GermaneDatabase(settings, secret_key, session).candidates()
     ranked = rank_unseen(candidates, read_seen_article_ids(args.seen_file))
-    batch = ranked[: settings.batch_size]
+    batch = select_batch(ranked, settings.batch_size, settings.topic_cap_per_batch)
 
     def fetch(candidate: Candidate) -> dict[str, Any] | Exception:
         try:
@@ -240,6 +273,7 @@ def main() -> None:
                 "file": str(article_file),
                 "view_score": candidate.view_score,
                 settings.rank_tag: candidate.rank_tag_score,
+                "topic": candidate.topic,
                 "imported_at": candidate.imported_at,
             }
             for candidate, article_file in saved
