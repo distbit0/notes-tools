@@ -1,0 +1,9 @@
+{
+  "blogs_file": "~/notes/blogs-to-follow.md",
+  "skip_sections": ["for dad"],
+  "state_dir": "~/.local/state/inoreader-blog-import",
+  "inoreader_redirect_uri": "http://127.0.0.1:8735/inoreader-callback",
+  "zone2_reserve": 10,
+  "transient_failure_days": 3,
+  "folder": "To sort"
+}

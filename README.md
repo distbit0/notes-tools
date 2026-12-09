@@ -39,6 +39,7 @@ The tables cover runnable entry points. The remaining Python and JavaScript file
 | `autoBlogPost/invertBlockquotes.py` | Normalizes nested blockquote conversations for blog publication. |
 | `autoBlogPost/run.sh` | Runs the blog publisher from its project directory. |
 | `gitWordCountHistory/src/main.py` | Samples Git history and plots Markdown word and file counts over time. |
+| `inoreader_blog_import/src/blog_import.py` | Subscribes Inoreader to the blogs, channels and podcasts in `blogs-to-follow.md` (Inoreader's feed search first, a web feed only as a last resort) and removes each handled line; daily systemd timer. |
 | `integrate_notes/src/integrate_notes.py` | Uses an LLM to integrate scratchpad material into one note or all notes marked for continuous organization. |
 | `integrate_notes/src/integrate_notes_spec.py` | Runs the alternative repository-exploration and edit-based scratchpad integration flow. |
 | `prioritise_habits/src/main.py` | Prioritizes due habits from local history and delivers scheduled prompts to notes, desktop notifications, or audio. |

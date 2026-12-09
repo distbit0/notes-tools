@@ -1,5 +1,14 @@
 # Decision Log
 
+## Inoreader blog import finds feeds with Inoreader's search; web feeds are a last resort
+
+- Date: 2026-12-10
+- Decision (user correction, 2026-12-10): always try Inoreader's own feed search ("Add feed" box) first, and make an Inoreader web feed only when no feed exists; web feeds should rarely be needed. The script's own feed discovery sits between the two as a fallback.
+- Exception: YouTube channels (and Invidious mirrors' `/channel/UC…` URLs), Apple Podcasts shows and Medium publications take their feed from the URL. Inoreader's search returned other channels' feeds for an Invidious channel and Apple's keynote podcasts for an Apple Podcasts show. Search suggestions are also checked to belong to the listed site and to still have posts: it suggested a dead Oaktree feed (404) and an empty Jekyll feed.
+- Inoreader's API cannot search for feeds or create web feeds, and its OPML import adds nothing (Germane's decision log). The search (`xjxfun=build_searcher_content`) and web feeds (`/webfeeder/api/scrape`, then `xjxfun=page2rss` with the chosen group) are the web app's undocumented calls, made with Brave's Inoreader cookies, as the Slack importer does. A web feed takes the first detected group that has 3 or more mostly same-site links and isn't navigation.
+- The import has its own read-write OAuth token (same Inoreader app as Germane, separate token file). Authorizing it left Germane's read-only token working. Both share the app's daily limit of 100 reads and 100 writes.
+- Lines that point at blogs rather than being one ("blogs mentioned here: <url>", X posts, images) need judgment, so the script annotates them instead of guessing; the timer job runs no LLM.
+
 ## Slack is read as the web client signed in through Brave
 
 - Date: 2026-12-04

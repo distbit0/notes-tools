@@ -1,0 +1,9 @@
+[Unit]
+Description=Subscribe Inoreader to the blogs in blogs-to-follow.md
+
+[Service]
+Type=oneshot
+Environment=HOME=/home/pimania
+ExecStartPre=/usr/bin/nm-online -q --timeout=60
+ExecStart=/home/pimania/dev/notes-tools/inoreader_blog_import/run.sh
+TimeoutStartSec=45min

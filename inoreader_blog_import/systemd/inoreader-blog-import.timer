@@ -1,0 +1,11 @@
+[Unit]
+Description=Subscribe Inoreader to the blogs in blogs-to-follow.md daily
+
+[Timer]
+OnCalendar=*-*-* 10:30:00
+RandomizedDelaySec=10min
+Persistent=true
+Unit=inoreader-blog-import.service
+
+[Install]
+WantedBy=timers.target
