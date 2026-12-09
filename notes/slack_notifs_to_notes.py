@@ -2,8 +2,9 @@
 
 Reads as the Slack web client, with the session token that the user's Slack
 sign-in in Brave yields on every run, and never changes Slack read state. Also
-appends both sides of every one-to-one human DM, read or not, to the private DM
-ledger (`dm_ledger.py`).
+appends both sides of every one-to-one human DM, read or not, and the user's
+own messages in channels and group DMs, to the private DM ledger
+(`dm_ledger.py`).
 """
 from __future__ import annotations
 
@@ -17,6 +18,7 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import parse_qs, urlparse
 
 import requests
 from loguru import logger
@@ -51,6 +53,10 @@ STATE_PATH = Path.home() / ".local/state/slack-notifs-state.json"
 DM_LEDGER_STATE_PATH = Path.home() / ".local/state/slack-dm-ledger-state.json"
 # A DM with no ledger entry yet is recorded from this far back.
 DM_LEDGER_INITIAL_LOOKBACK = timedelta(days=7)
+# The user's own messages outside one-to-one DMs, found by search: when the
+# last search ran, and the messages it recorded that the next one may see again.
+OWN_MESSAGES_STATE_PATH = Path.home() / ".local/state/slack-own-messages-ledger-state.json"
+OWN_MESSAGES_SEARCH_OVERLAP = timedelta(days=1)
 # The activity feed keeps read items too; unread mentions older than this are
 # not looked for.
 MENTION_LOOKBACK = timedelta(days=30)
@@ -390,6 +396,41 @@ class SlackWorkspace:
             )
         return self._channel_names[channel_id]
 
+    def own_messages_since(self, since_ts: str) -> list[dict[str, Any]]:
+        """The user's own messages anywhere in the workspace, thread replies
+        included, oldest first, as search matches."""
+        # Slack's after: takes a whole day in the user's time zone and excludes
+        # it, so the search starts a day early and the matches are cut here.
+        after_day = (
+            datetime.fromtimestamp(float(since_ts), tz=timezone.utc) - timedelta(days=1)
+        ).date()
+        query = f"from:<@{self.self_user_id()}> after:{after_day.isoformat()}"
+        matches: list[dict[str, Any]] = []
+        page = 1
+        while True:
+            payload = self._call(
+                "search.messages",
+                {
+                    "query": query,
+                    "sort": "timestamp",
+                    "sort_dir": "desc",
+                    "count": "100",
+                    "page": str(page),
+                },
+            )
+            results = payload["messages"]
+            batch = results["matches"]
+            matches.extend(
+                match for match in batch if ts_value(match["ts"]) >= ts_value(since_ts)
+            )
+            if (
+                not batch
+                or page >= results["paging"]["pages"]
+                or ts_value(batch[-1]["ts"]) < ts_value(since_ts)
+            ):
+                return sorted(matches, key=lambda match: ts_value(match["ts"]))
+            page += 1
+
     def member_ids(self, channel_id: str) -> list[str]:
         members: list[str] = []
         cursor = ""
@@ -628,6 +669,75 @@ def collect_mentions(
     return notifications
 
 
+def thread_ts_from_permalink(permalink: str) -> str | None:
+    thread_ts = parse_qs(urlparse(permalink).query).get("thread_ts")
+    return valid_ts(thread_ts[0]) if thread_ts else None
+
+
+def group_conversation_name(workspace: SlackWorkspace, channel: dict[str, Any]) -> str:
+    channel_id = require_string(channel.get("id"), field_name="search match channel")
+    if channel.get("is_mpim") is True:
+        self_user_id = workspace.self_user_id()
+        return ", ".join(
+            sorted(
+                workspace.user(member_id).name
+                for member_id in workspace.member_ids(channel_id)
+                if member_id != self_user_id
+            )
+        )
+    return workspace.channel_name(channel_id)
+
+
+def collect_own_group_messages(
+    workspace: SlackWorkspace, own_state: dict[str, Any], now: datetime
+) -> list[dict[str, Any]]:
+    """Ledger records of the user's own messages outside one-to-one DMs: in
+    channels and group DMs, thread replies included. Updates own_state."""
+    searched_through = own_state.get("searched_through_ts")
+    window_start = (
+        ms_to_ts(int((now - DM_LEDGER_INITIAL_LOOKBACK).timestamp() * 1000))
+        if searched_through is None
+        # Search indexing can lag, so each run looks back over the last one.
+        else ms_to_ts(ts_to_ms(searched_through) - int(OWN_MESSAGES_SEARCH_OVERLAP.total_seconds() * 1000))
+    )
+    recorded = set(own_state.get("recorded", []))
+    self_user_id = workspace.self_user_id()
+    records: list[dict[str, Any]] = []
+    for match in workspace.own_messages_since(window_start):
+        channel = match.get("channel") or {}
+        # One-to-one DMs are recorded on both sides from their history.
+        if channel.get("is_im") is True or match.get("user") != self_user_id:
+            continue
+        channel_id = require_string(channel.get("id"), field_name="search match channel")
+        ts = valid_ts(match.get("ts"))
+        key = f"{channel_id}/{ts}"
+        if key in recorded:
+            continue
+        recorded.add(key)
+        thread_ts = thread_ts_from_permalink(match.get("permalink") or "")
+        records.append(
+            dm_ledger.ledger_record(
+                conversation_type="group",
+                conversation_id=channel_id,
+                conversation_name=group_conversation_name(workspace, channel),
+                message_id=ts,
+                timestamp_ms=ts_to_ms(ts),
+                from_me=True,
+                sender_name="me",
+                text=message_text(match, workspace),
+                reply_to_message_id=thread_ts if thread_ts not in (None, ts) else None,
+            )
+        )
+    searched_through_ts = ms_to_ts(int(now.timestamp() * 1000))
+    keep_after = ts_to_ms(searched_through_ts) - int(OWN_MESSAGES_SEARCH_OVERLAP.total_seconds() * 1000)
+    own_state["searched_through_ts"] = searched_through_ts
+    # Only keys the next run's overlap can return again are worth keeping.
+    own_state["recorded"] = sorted(
+        key for key in recorded if ts_to_ms(key.partition("/")[2]) >= keep_after
+    )
+    return records
+
+
 def collect(
     workspace: SlackWorkspace,
     state: dict[str, dict[str, str]],
@@ -683,6 +793,20 @@ def load_ledger_state(path: Path) -> dict[str, str]:
     return load_ts_map(path, json.loads(path.read_text(encoding="utf-8")), label="ledger state")
 
 
+def load_own_messages_state(path: Path) -> dict[str, Any]:
+    if not path.exists():
+        return {}
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    if (
+        not isinstance(payload, dict)
+        or not isinstance(payload.get("recorded"), list)
+        or not all(isinstance(key, str) and "/" in key for key in payload["recorded"])
+    ):
+        raise RuntimeError(f"Invalid own-messages ledger state: {path}")
+    valid_ts(payload.get("searched_through_ts"))
+    return payload
+
+
 def save_json(path: Path, payload: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
@@ -699,7 +823,9 @@ def run() -> int:
     workspace = SlackWorkspace(session.call, domain)
     state = load_state(STATE_PATH)
     ledger_state = load_ledger_state(DM_LEDGER_STATE_PATH)
+    own_messages_state = load_own_messages_state(OWN_MESSAGES_STATE_PATH)
     notifications, ledger_records = collect(workspace, state, ledger_state, now)
+    ledger_records += collect_own_group_messages(workspace, own_messages_state, now)
 
     if notifications:
         for notification in notifications:
@@ -724,6 +850,7 @@ def run() -> int:
     # Appending first means a crash before the state write only repeats records.
     dm_ledger.append_records("slack", ledger_records)
     save_json(DM_LEDGER_STATE_PATH, ledger_state)
+    save_json(OWN_MESSAGES_STATE_PATH, own_messages_state)
     logger.info("Processed Slack notifications")
     return 0
 

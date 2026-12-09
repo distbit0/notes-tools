@@ -816,11 +816,16 @@ class LedgerClient:
     def __init__(self, messages_by_chat):
         self.messages_by_chat = messages_by_chat
         self.requests = []
+        self.searches = []
 
-    async def iter_messages(self, entity, min_id=0):
-        self.requests.append((entity.id, min_id))
+    async def iter_messages(self, entity, min_id=0, from_user=None):
+        if from_user is None:
+            self.requests.append((entity.id, min_id))
+        else:
+            self.searches.append((entity.id, min_id, from_user))
         for message in sorted(self.messages_by_chat[entity.id], key=lambda m: -m.id):
-            if message.id > min_id:
+            # Telegram's search returns only the user's own messages.
+            if message.id > min_id and (from_user is None or message.out):
                 yield message
 
 
@@ -865,6 +870,67 @@ def test_dm_ledger_records_both_sides_of_new_dms_and_skips_idle_chats_and_bots()
     assert client.requests == []
 
 
+def test_group_ledger_records_only_the_users_own_messages_since_the_group_cursor() -> None:
+    new_group = SimpleNamespace(id=555, title="Market group")
+    known_group = SimpleNamespace(id=666, title="Trip group")
+    messages = {
+        555: [
+            ledger_message(49, 500, out=True, text="before the lookback"),
+            ledger_message(50, 900),
+            ledger_message(51, 1_100, out=True, text="answer", reply_to=50),
+            ledger_message(52, 1_200),
+            ledger_message(53, 1_300, out=True, text="later"),
+            ledger_message(54, 1_400),
+        ],
+        666: [ledger_message(70, 900, out=True), ledger_message(71, 1_100), ledger_message(72, 1_200, out=True)],
+    }
+    client = LedgerClient(messages)
+    collector = telegram_notifs_to_notes.DmLedgerCollector(
+        # A DM chat whose user id equals a group id keeps its own cursor.
+        latest_message_ids={"group:666": 71, "555": 3},
+        since_ms=1_000_000,
+    )
+
+    def group_dialog(entity):
+        return SimpleNamespace(entity=entity, name=entity.title, is_user=False, message=max(messages[entity.id], key=lambda m: m.id))
+
+    for entity in (new_group, known_group):
+        asyncio.run(collector.collect_group(client, group_dialog(entity), entity))
+
+    assert [
+        (r["conversation_type"], r["conversation_id"], r["conversation_name"], r["message_id"], r["from_me"], r["text"], r["reply_to_message_id"])
+        for r in collector.records
+    ] == [
+        ("group", "555", "Market group", "51", True, "answer", "50"),
+        ("group", "555", "Market group", "53", True, "later", None),
+        ("group", "666", "Trip group", "72", True, "hi", None),
+    ]
+    # The cursor passes the newest incoming message too, so an idle group costs no request.
+    assert collector.latest_message_ids == {"group:555": 54, "group:666": 72, "555": 3}
+    assert client.searches == [(555, 0, "me"), (666, 71, "me")]
+    assert client.requests == []
+
+    client.searches.clear()
+    asyncio.run(collector.collect_group(client, group_dialog(new_group), new_group))
+    assert client.searches == []
+
+
+def test_group_can_notify_covers_small_groups_and_groups_with_mentions() -> None:
+    state = telegram_notifs_to_notes.empty_state()
+    cursor = telegram_notifs_to_notes.MessageCursor(chat_id=2, sender_id=9, timestamp_ms=1, message_id=1)
+    state["group"][1] = cursor
+    state["mention"][2] = cursor
+    group_dialog = SimpleNamespace(is_user=False)
+    can_notify = telegram_notifs_to_notes.group_can_notify
+
+    assert can_notify(group_dialog, 1, None, 0, state)
+    assert can_notify(group_dialog, 2, None, 0, state)
+    assert can_notify(group_dialog, 3, "group", 0, state)
+    assert can_notify(group_dialog, 3, None, 1, state)
+    assert not can_notify(group_dialog, 3, None, 0, state)
+    assert not can_notify(SimpleNamespace(is_user=True), 1, "dm", 0, state)
+
+
 def test_save_dm_ledger_appends_records_then_saves_cursors(tmp_path, private_dm_ledger_dir) -> None:
     state_path = tmp_path / "ledger-state.json"
     collector = telegram_notifs_to_notes.load_dm_ledger_collector(state_path, datetime.now(tz=timezone.utc))
@@ -877,28 +943,41 @@ def test_save_dm_ledger_appends_records_then_saves_cursors(tmp_path, private_dm_
     assert (private_dm_ledger_dir / "telegram.jsonl").read_text(encoding="utf-8").count("\n") == 1
 
 
-def test_collect_notifications_feeds_only_user_dialogs_to_the_dm_ledger() -> None:
+def test_collect_notifications_feeds_dms_and_notifying_groups_to_the_ledger() -> None:
     alice = telegram_notifs_to_notes.User(id=111, first_name="Alice")
     group = SimpleNamespace(id=555, title="Big", participants_count=400)
+    mentioned_group = SimpleNamespace(id=777, title="Mentions", participants_count=400)
     dialogs = [
         SimpleNamespace(entity=alice, name="Alice", is_user=True, unread_count=0, unread_mentions_count=0, unread_mark=False),
         SimpleNamespace(entity=group, name="Big", is_user=False, unread_count=0, unread_mentions_count=0, unread_mark=False, archived=False),
+        SimpleNamespace(entity=mentioned_group, name="Mentions", is_user=False, unread_count=0, unread_mentions_count=0, unread_mark=False, archived=False),
     ]
+    state = telegram_notifs_to_notes.empty_state()
+    state["mention"][777] = telegram_notifs_to_notes.MessageCursor(chat_id=777, sender_id=9, timestamp_ms=1, message_id=1)
     seen = []
+    groups_seen = []
 
     class Collector:
         async def collect(self, _client, dialog, entity):
             seen.append(entity.id)
+
+        async def collect_group(self, _client, dialog, entity):
+            groups_seen.append(entity.id)
 
     class FakeClient:
         async def iter_dialogs(self):
             for dialog in dialogs:
                 yield dialog
 
+        async def iter_messages(self, *_args, **_kwargs):
+            for message in ():
+                yield message
+
     original = telegram_notifs_to_notes.resolve_dialog_url
     telegram_notifs_to_notes.resolve_dialog_url = resolve_dialog_url_stub
     try:
-        asyncio.run(telegram_notifs_to_notes.collect_notifications(FakeClient(), telegram_notifs_to_notes.empty_state(), Collector()))
+        asyncio.run(telegram_notifs_to_notes.collect_notifications(FakeClient(), state, Collector()))
     finally:
         telegram_notifs_to_notes.resolve_dialog_url = original
     assert seen == [111]
+    assert groups_seen == [777]

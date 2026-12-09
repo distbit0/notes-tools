@@ -483,7 +483,8 @@ def build_entry(
 def dm_ledger_records(
     envelopes: list[dict[str, Any]], self_uuid: str
 ) -> list[dict[str, Any]]:
-    """Both sides of every direct message in the envelopes, read or not."""
+    """Both sides of every direct message in the envelopes, read or not, and the
+    user's own messages in every group."""
     names = sender_names(envelopes)
     records: list[dict[str, Any]] = []
     for envelope in envelopes:
@@ -502,26 +503,35 @@ def dm_ledger_records(
         edit = container.get("editMessage")
         if isinstance(edit, dict):
             data_message = edit.get("dataMessage")
-        if (
-            not isinstance(data_message, dict)
-            or data_message.get("groupInfo")
-            or not has_content(data_message)
-        ):
+        if not isinstance(data_message, dict) or not has_content(data_message):
             continue
         timestamp_ms = data_message.get("timestamp")
-        if not isinstance(peer_uuid, str) or not peer_uuid:
-            raise RuntimeError("Signal direct message is missing its conversation uuid")
         if not isinstance(timestamp_ms, int) or timestamp_ms <= 0:
-            raise RuntimeError("Signal direct message is missing its timestamp")
-        conversation_name = (
-            "Note to Self"
-            if peer_uuid == self_uuid
-            else display_name(peer_uuid, names, self_uuid, peer_number)
-        )
+            raise RuntimeError("Signal message is missing its timestamp")
+        group_info = data_message.get("groupInfo")
+        if group_info:
+            # Other members' group messages are not recorded.
+            if not from_me:
+                continue
+            conversation_type = "group"
+            conversation_id = group_info.get("groupId")
+            if not isinstance(conversation_id, str) or not conversation_id:
+                raise RuntimeError("Signal group message is missing groupId")
+            conversation_name = group_info.get("groupName") or f"group {conversation_id}"
+        else:
+            if not isinstance(peer_uuid, str) or not peer_uuid:
+                raise RuntimeError("Signal direct message is missing its conversation uuid")
+            conversation_type, conversation_id = "dm", peer_uuid
+            conversation_name = (
+                "Note to Self"
+                if peer_uuid == self_uuid
+                else display_name(peer_uuid, names, self_uuid, peer_number)
+            )
         quote = data_message.get("quote") or {}
         records.append(
             dm_ledger.ledger_record(
-                conversation_id=peer_uuid,
+                conversation_type=conversation_type,
+                conversation_id=conversation_id,
                 conversation_name=conversation_name,
                 message_id=signal_message_id(author_uuid, timestamp_ms),
                 timestamp_ms=timestamp_ms,

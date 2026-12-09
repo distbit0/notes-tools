@@ -12,6 +12,7 @@ from urllib.parse import unquote
 
 import requests
 
+import dm_ledger
 from notes_utils import format_notification_label
 from social_notif_common import (
     ItemCursor,
@@ -38,6 +39,8 @@ X_CHAT_MESSAGE_PULL_VERSION = 1788882958
 X_CHAT_INBOX_CONVERSATION_LIMIT = 20
 X_CHAT_EVENTS_PER_CONVERSATION = 10
 X_CHAT_ENCRYPTED_TEXT = "[encrypted X Chat message; open X to read it]"
+# A conversation with no DM ledger cursor yet is recorded from this far back.
+X_LEDGER_INITIAL_LOOKBACK_MS = 7 * 24 * 60 * 60 * 1000
 X_MENTION_ELEMENTS = {
     "user_replied_to_your_tweet": "reply",
     "user_mentioned_you": "mention",
@@ -501,7 +504,89 @@ def collect_x_dms(
             )
         )
 
+    dm_ledger.append_records(
+        "x",
+        x_dm_ledger_records(
+            payload, client.self_user_id, state, int(time.time() * 1000)
+        ),
+    )
     return notifications
+
+
+def is_new_for_ledger(
+    cursor: ItemCursor, previous: ItemCursor | None, now_ms: int
+) -> bool:
+    if previous is None:
+        return cursor.timestamp_ms >= now_ms - X_LEDGER_INITIAL_LOOKBACK_MS
+    return is_newer_than_cursor(cursor, previous)
+
+
+def x_dm_ledger_records(
+    payload: dict[str, Any],
+    self_user_id: str,
+    state: dict[str, dict[str, ItemCursor]],
+    now_ms: int,
+) -> list[dict[str, Any]]:
+    """DM ledger records from the legacy DM inbox: both sides of one-to-one
+    conversations and the user's own messages in group DMs, read or not."""
+    inbox_state = payload["inbox_initial_state"]
+    conversations = inbox_state["conversations"]
+    users = inbox_state["users"]
+    previous_cursors = dict(state["x_dm_ledger"])
+    records: list[dict[str, Any]] = []
+    for entry in inbox_state["entries"]:
+        message = entry.get("message")
+        if not isinstance(message, dict):
+            continue
+        conversation_id = require_non_empty_string(
+            message.get("conversation_id"), field_name="X DM conversation id"
+        )
+        conversation = conversations[conversation_id]
+        # Untrusted conversations are message requests the user never accepted.
+        if conversation.get("trusted") is not True:
+            continue
+        message_id = require_non_empty_string(message.get("id"), field_name="X DM id")
+        cursor = ItemCursor(
+            conversation_id,
+            parse_int(message.get("time"), field_name="X DM time"),
+            message_id,
+        )
+        if not is_new_for_ledger(cursor, previous_cursors.get(conversation_id), now_ms):
+            continue
+        update_state_cursor(state, "x_dm_ledger", cursor)
+        message_data = message["message_data"]
+        sender_id = require_non_empty_string(
+            message_data.get("sender_id"), field_name=f"sender id for X DM {message_id}"
+        )
+        from_me = sender_id == self_user_id
+        is_group = conversation.get("type") != "ONE_TO_ONE"
+        if is_group and not from_me:
+            continue
+        if is_group:
+            conversation_name = x_conversation_name(
+                conversation, users, self_user_id=self_user_id
+            ) or f"group {conversation_id}"
+        else:
+            partner_id = require_non_empty_string(
+                message_data.get("recipient_id") if from_me else sender_id,
+                field_name=f"partner of X DM {message_id}",
+            )
+            conversation_name = x_user_name(users, partner_id)
+        reply_id = (message_data.get("reply_data") or {}).get("id")
+        records.append(
+            dm_ledger.ledger_record(
+                conversation_type="group" if is_group else "dm",
+                conversation_id=conversation_id,
+                conversation_name=conversation_name,
+                message_id=message_id,
+                timestamp_ms=cursor.timestamp_ms,
+                from_me=from_me,
+                sender_name="me" if from_me else x_user_name(users, sender_id),
+                text=message_data.get("text") or None,
+                reply_to_message_id=str(reply_id) if reply_id else None,
+            )
+        )
+    return sorted(records, key=lambda record: (record["timestamp_ms"], record["message_id"]))
 
 
 def collect_x_notifications(
@@ -700,6 +785,57 @@ def collect_x_chat_conversation(
     return notifications
 
 
+def x_chat_ledger_records(
+    item: dict[str, Any],
+    self_user_id: str,
+    state: dict[str, dict[str, ItemCursor]],
+    legacy_message_ids: set[str],
+    now_ms: int,
+) -> list[dict[str, Any]]:
+    """DM ledger records of the encrypted X Chat messages that the legacy inbox
+    lacks: both sides of one-to-one chats and the user's own group messages.
+    Their text is encrypted, so it is not recorded."""
+    detail = item["conversation_detail"]
+    conversation_id = require_non_empty_string(
+        detail.get("conversation_id"), field_name="X Chat conversation id"
+    )
+    conversation_key = x_chat_conversation_key(conversation_id)
+    is_group = conversation_id.startswith("g")
+    names = x_chat_user_names(detail)
+    other_names = [name for user_id, name in names.items() if user_id != self_user_id]
+    conversation_name = ", ".join(other_names) or f"chat {conversation_key}"
+    previous = state["x_chat_ledger"].get(conversation_key)
+    records: list[dict[str, Any]] = []
+    for encoded_event in item.get("latest_message_events") or []:
+        event = XChatEvent.decode(encoded_event)
+        cursor = ItemCursor(conversation_key, event.created_at_ms, str(event.sequence_id))
+        if not is_new_for_ledger(cursor, previous, now_ms):
+            continue
+        update_state_cursor(state, "x_chat_ledger", cursor)
+        from_me = event.sender_id == self_user_id
+        # Unencrypted and mirrored messages are recorded, with their text,
+        # from the legacy inbox.
+        if not event.is_encrypted_message or str(event.sequence_id) in legacy_message_ids:
+            continue
+        if is_group and not from_me:
+            continue
+        records.append(
+            dm_ledger.ledger_record(
+                conversation_type="group" if is_group else "dm",
+                conversation_id=conversation_key,
+                conversation_name=conversation_name,
+                message_id=str(event.sequence_id),
+                timestamp_ms=event.created_at_ms,
+                from_me=from_me,
+                sender_name="me"
+                if from_me
+                else names.get(event.sender_id, f"user {event.sender_id}"),
+                text=None,
+            )
+        )
+    return sorted(records, key=lambda record: (record["timestamp_ms"], record["message_id"]))
+
+
 def collect_x_chat_notifications(
     state: dict[str, dict[str, ItemCursor]],
 ) -> list[SocialNotification]:
@@ -710,10 +846,18 @@ def collect_x_chat_notifications(
         raise RuntimeError("X Chat inbox response is missing its items")
     legacy_message_ids = legacy_dm_message_ids(client.fetch_dm_inbox())
     notifications: list[SocialNotification] = []
+    ledger_records: list[dict[str, Any]] = []
+    now_ms = int(time.time() * 1000)
     for item in page["items"]:
         notifications.extend(
             collect_x_chat_conversation(
                 item, client.self_user_id, state, legacy_message_ids
             )
         )
+        ledger_records.extend(
+            x_chat_ledger_records(
+                item, client.self_user_id, state, legacy_message_ids, now_ms
+            )
+        )
+    dm_ledger.append_records("x", ledger_records)
     return notifications

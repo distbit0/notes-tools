@@ -38,3 +38,45 @@ def test_append_records_drops_a_partial_last_line(private_dm_ledger_dir) -> None
 
     lines = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
     assert [line["message_id"] for line in lines] == ["1", "2"]
+
+
+def test_records_say_whether_they_cover_a_dm_or_a_group() -> None:
+    assert record("1")["conversation_type"] == "dm"
+    group_record = dm_ledger.ledger_record(
+        conversation_type="group",
+        conversation_id="g",
+        conversation_name="Group",
+        message_id="2",
+        timestamp_ms=1_000,
+        from_me=True,
+        sender_name="me",
+        text="hi all",
+    )
+    assert group_record["conversation_type"] == "group"
+
+
+def test_group_records_refuse_other_members_messages() -> None:
+    import pytest
+
+    with pytest.raises(ValueError):
+        dm_ledger.ledger_record(
+            conversation_type="group",
+            conversation_id="g",
+            conversation_name="Group",
+            message_id="3",
+            timestamp_ms=1_000,
+            from_me=False,
+            sender_name="Alice",
+            text="not recorded",
+        )
+    with pytest.raises(ValueError):
+        dm_ledger.ledger_record(
+            conversation_type="channel",
+            conversation_id="c",
+            conversation_name="Channel",
+            message_id="4",
+            timestamp_ms=1_000,
+            from_me=True,
+            sender_name="me",
+            text=None,
+        )

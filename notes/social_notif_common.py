@@ -25,6 +25,9 @@ STATE_BUCKETS = (
     "x_reply",
     "x_dm",
     "x_chat",
+    # Per-conversation cursors of the X DMs recorded in the DM ledger.
+    "x_dm_ledger",
+    "x_chat_ledger",
     "lesswrong_notification",
     "lesswrong_dm",
     "ethresearch_notification",

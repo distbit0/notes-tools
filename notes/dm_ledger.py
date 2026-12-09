@@ -1,11 +1,29 @@
-"""A private local record of both sides of every direct-message conversation.
+"""A private local record of the user's conversations, kept outside the vault.
 
 The message importers append one JSON object per message to
-`<LEDGER_DIR>/<source>.jsonl`, whether or not the message was read or sent by
-the user. The notes vault's `scheduled-distill-assistant-chats` job reads it.
+`<LEDGER_DIR>/<source>.jsonl`, whether or not the message was read. The notes
+vault's inbox triage reads it to see whether the user has already replied to a
+notified message, and `scheduled-distill-assistant-chats` reads its DMs.
 Records are never rewritten, and a message may be appended more than once
 when an importer run is retried, so readers deduplicate by
 (source, conversation_id, message_id).
+
+`conversation_type` says what a record covers:
+
+- "dm": a one-to-one conversation. Both sides are recorded.
+- "group": a group chat, group DM or channel. Only the user's own messages are
+  recorded (`from_me` is always true), which is enough to tell whether and
+  when they answered a notified message without keeping everyone else's
+  messages. Which groups are covered depends on the source: Telegram records
+  the groups that can raise notifications (small unmuted groups and groups
+  where the user has been mentioned); Signal, Slack and X record every group.
+
+Records written before 10 Dec 2026 lack `conversation_type`; they are all DMs.
+`conversation_id` and `message_id` use the same values as the msg notes'
+`msg-thread` and `Message ID`, or, for X, the conversation id in the inbox
+line's URL. `reply_to_message_id` is the message the user's message quoted or
+the thread it replied in. `text` is None for a message without text and for an
+end-to-end encrypted X Chat message, whose text only X's own client can read.
 """
 from __future__ import annotations
 
@@ -16,6 +34,7 @@ from typing import Any
 
 
 LEDGER_DIR = Path.home() / ".local/share/notes-tools/dm-ledger"
+CONVERSATION_TYPES = ("dm", "group")
 
 
 def ledger_record(
@@ -29,8 +48,14 @@ def ledger_record(
     text: str | None,
     reply_to_message_id: str | None = None,
     edited: bool = False,
+    conversation_type: str = "dm",
 ) -> dict[str, Any]:
+    if conversation_type not in CONVERSATION_TYPES:
+        raise ValueError(f"Unknown ledger conversation type: {conversation_type!r}")
+    if conversation_type == "group" and not from_me:
+        raise ValueError("Group ledger records hold only the user's own messages")
     return {
+        "conversation_type": conversation_type,
         "conversation_id": conversation_id,
         "conversation_name": conversation_name,
         "message_id": message_id,

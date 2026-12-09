@@ -324,8 +324,16 @@ def sent_sync(timestamp_ms: int, text: str, destination_uuid: str = CONTACT_UUID
     }
 
 
-def test_dm_ledger_records_both_sides_of_dms_whether_read_or_not() -> None:
-    group_sent = sent_sync(5_000, "to the group", groupInfo={"groupId": SMALL_GROUP_ID})
+def test_dm_ledger_records_both_sides_of_dms_and_own_group_messages() -> None:
+    # A group send names the group, not a destination.
+    group_sent = sent_sync(
+        5_000,
+        "to the group",
+        destination_uuid=None,
+        groupInfo={"groupId": SMALL_GROUP_ID, "groupName": "Small group"},
+        quote={"id": 3_000, "authorUuid": OTHER_UUID},
+    )
+    unnamed_group_sent = sent_sync(5_500, "again", destination_uuid=None, groupInfo={"groupId": SMALL_GROUP_ID})
     sent_edit = {
         "sourceUuid": SELF_UUID,
         "syncMessage": {
@@ -346,6 +354,7 @@ def test_dm_ledger_records_both_sides_of_dms_whether_read_or_not() -> None:
             envelope(3_000, "group chatter", group_id=SMALL_GROUP_ID),
             envelope(4_000, None, reaction={"emoji": "👍", "targetSentTimestamp": 2_000}),
             group_sent,
+            unnamed_group_sent,
             sent_edit,
             sent_sync(7_000, "reminder", destination_uuid=SELF_UUID),
         ],
@@ -353,17 +362,23 @@ def test_dm_ledger_records_both_sides_of_dms_whether_read_or_not() -> None:
     )
 
     assert [
-        (r["conversation_id"], r["conversation_name"], r["sender_name"], r["from_me"], r["text"], r["edited"])
+        (r["conversation_type"], r["conversation_id"], r["conversation_name"], r["sender_name"], r["from_me"], r["text"], r["edited"])
         for r in records
     ] == [
-        (CONTACT_UUID, "Contact", "Contact", False, "seen on phone", False),
-        (CONTACT_UUID, "Contact", "me", True, "my reply", False),
-        (CONTACT_UUID, "Contact", "me", True, "my fixed reply", True),
-        (SELF_UUID, "Note to Self", "me", True, "reminder", False),
+        ("dm", CONTACT_UUID, "Contact", "Contact", False, "seen on phone", False),
+        ("dm", CONTACT_UUID, "Contact", "me", True, "my reply", False),
+        # Other members' group messages are left out; the user's own are kept.
+        ("group", SMALL_GROUP_ID, "Small group", "me", True, "to the group", False),
+        ("group", SMALL_GROUP_ID, f"group {SMALL_GROUP_ID}", "me", True, "again", False),
+        ("dm", CONTACT_UUID, "Contact", "me", True, "my fixed reply", True),
+        ("dm", SELF_UUID, "Note to Self", "me", True, "reminder", False),
     ]
     assert records[0]["message_id"] == f"{CONTACT_UUID}:1000"
     assert records[1]["message_id"] == f"{SELF_UUID}:2000"
     assert records[1]["reply_to_message_id"] == f"{CONTACT_UUID}:1000"
+    # The group message id matches the msg notes' ids for the message it quoted.
+    assert records[2]["message_id"] == f"{SELF_UUID}:5000"
+    assert records[2]["reply_to_message_id"] == f"{OTHER_UUID}:3000"
 
 
 def test_run_appends_archived_dms_to_the_ledger_once(monkeypatch, tmp_path, private_dm_ledger_dir) -> None:

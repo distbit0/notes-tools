@@ -46,10 +46,13 @@ TELEGRAM_AUTH_COMMAND = (
 NOTES_FILE = Path.home() / "notes/inbox-index.md"
 LOG_PATH = Path(__file__).with_name("telegram-notifs.log")
 STATE_PATH = Path.home() / ".local/state/telegram-notifs-state.json"
-# Newest message id (service messages included) recorded per DM chat in the ledger.
+# Newest message id (service messages included) recorded per DM chat in the
+# ledger, and newest message id looked past per group chat.
 DM_LEDGER_STATE_PATH = Path.home() / ".local/state/telegram-dm-ledger-state.json"
 # A DM chat with no ledger entry yet is recorded from this far back.
 DM_LEDGER_INITIAL_LOOKBACK = timedelta(days=7)
+# Group chats' cursors in that state file, keyed apart from DM chats.
+GROUP_LEDGER_KEY_PREFIX = "group:"
 SMALL_GROUP_MAX_PARTICIPANTS = 15
 # A healthy connect takes a few seconds. Telethon's own TCP retries give up
 # within about 66 seconds with their own error, so this deadline only catches
@@ -629,11 +632,54 @@ def build_notification(
 
 @dataclass
 class DmLedgerCollector:
-    """Collects both sides of each non-bot DM chat, read or unread, for dm_ledger."""
+    """Collects records for dm_ledger: both sides of each non-bot DM chat, read
+    or unread, and the user's own messages in the groups that can notify."""
 
     latest_message_ids: dict[str, int]
     since_ms: int
     records: list[dict[str, Any]] = field(default_factory=list)
+
+    async def collect_group(
+        self, client: TelegramClient, dialog: Any, entity: Any
+    ) -> None:
+        conversation_id = str(dialog_entity_id(entity))
+        # Group ids are cursor keys of their own: Telegram does not keep user
+        # and chat ids apart.
+        cursor_key = f"{GROUP_LEDGER_KEY_PREFIX}{conversation_id}"
+        latest_id = self.latest_message_ids.get(cursor_key)
+        top_message = dialog.message
+        if top_message is None or (latest_id is not None and top_message.id <= latest_id):
+            return
+        conversation_name = display_name(entity, dialog.name)
+        new_records = []
+        # A server-side search for the user's own messages: one request per
+        # group with new activity, however busy the group is.
+        async for message in client.iter_messages(
+            entity, min_id=latest_id or 0, from_user="me"
+        ):
+            timestamp_ms, message_id = message_sort_key(message)
+            if latest_id is None and timestamp_ms < self.since_ms:
+                break
+            if isinstance(message, MessageService) or not message.out:
+                continue
+            reply_id = getattr(message, "reply_to_msg_id", None)
+            new_records.append(
+                dm_ledger.ledger_record(
+                    conversation_type="group",
+                    conversation_id=conversation_id,
+                    conversation_name=conversation_name,
+                    message_id=str(message_id),
+                    timestamp_ms=timestamp_ms,
+                    from_me=True,
+                    sender_name="me",
+                    text=raw_message_text(message),
+                    reply_to_message_id=str(reply_id) if isinstance(reply_id, int) else None,
+                )
+            )
+        self.latest_message_ids[cursor_key] = max(
+            [top_message.id, *(int(record["message_id"]) for record in new_records)]
+        )
+        self.records.extend(reversed(new_records))
 
     async def collect(self, client: TelegramClient, dialog: Any, entity: Any) -> None:
         if getattr(entity, "bot", False):
@@ -672,6 +718,24 @@ class DmLedgerCollector:
                 )
             )
         self.records.extend(reversed(new_records))
+
+
+def group_can_notify(
+    dialog: Any,
+    chat_id: int,
+    message_kind: str | None,
+    unread_mentions_count: int,
+    state: dict[str, dict[int, MessageCursor]],
+) -> bool:
+    """Whether a group chat is, or has been, a source of inbox notifications."""
+    if dialog.is_user:
+        return False
+    return (
+        message_kind == "group"
+        or unread_mentions_count > 0
+        or chat_id in state["group"]
+        or chat_id in state["mention"]
+    )
 
 
 def load_dm_ledger_collector(path: Path, now: datetime) -> DmLedgerCollector:
@@ -771,6 +835,11 @@ async def collect_notifications(
                         reply_context,
                     )
                 )
+
+        if dm_ledger_collector is not None and group_can_notify(
+            dialog, chat_id, message_kind, unread_mentions_count, state
+        ):
+            await dm_ledger_collector.collect_group(client, dialog, entity)
 
         mention_cursor = state["mention"].get(chat_id)
 

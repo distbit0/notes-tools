@@ -504,3 +504,103 @@ def test_x_chat_skips_muted_conversations() -> None:
         )
         == []
     )
+
+
+X_GROUP_ID = "300"
+X_NOW_MS = 10_000_000_000
+
+
+def x_legacy_message(message_id: int, conversation_id: str, sender_id: str, time_ms: int, text: str, **data) -> dict:
+    return {
+        "message": {
+            "id": str(message_id),
+            "time": str(time_ms),
+            "conversation_id": conversation_id,
+            "message_data": {"id": str(message_id), "time": str(time_ms), "sender_id": sender_id, "text": text, **data},
+        }
+    }
+
+
+def x_legacy_inbox(entries: list[dict]) -> dict:
+    one_to_one = f"{X_SELF_ID}-{X_CONTACT_ID}"
+    return {
+        "inbox_initial_state": {
+            "conversations": {
+                one_to_one: {"conversation_id": one_to_one, "type": "ONE_TO_ONE", "trusted": True},
+                X_GROUP_ID: {
+                    "conversation_id": X_GROUP_ID,
+                    "type": "GROUP_DM",
+                    "trusted": True,
+                    "name": "Trip planning",
+                },
+                "999-100": {"conversation_id": "999-100", "type": "ONE_TO_ONE", "trusted": False},
+            },
+            "users": {X_CONTACT_ID: {"name": "Contact"}, "400": {"name": "Other member"}},
+            "entries": entries,
+        }
+    }
+
+
+def test_x_dm_ledger_records_both_sides_of_dms_and_own_group_messages() -> None:
+    one_to_one = f"{X_SELF_ID}-{X_CONTACT_ID}"
+    day_ms = 24 * 60 * 60 * 1000
+    payload = x_legacy_inbox(
+        [
+            {"trust_conversation": {}},
+            x_legacy_message(1, one_to_one, X_CONTACT_ID, X_NOW_MS - 8 * day_ms, "too old for a new conversation"),
+            x_legacy_message(2, one_to_one, X_CONTACT_ID, X_NOW_MS - 3_000, "question?", recipient_id=X_SELF_ID),
+            x_legacy_message(
+                3, one_to_one, X_SELF_ID, X_NOW_MS - 2_000, "answer", recipient_id=X_CONTACT_ID,
+                reply_data={"id": "2", "sender_id": X_CONTACT_ID},
+            ),
+            x_legacy_message(4, X_GROUP_ID, "400", X_NOW_MS - 1_500, "anyone around?"),
+            x_legacy_message(5, X_GROUP_ID, X_SELF_ID, X_NOW_MS - 1_000, "me"),
+            x_legacy_message(6, "999-100", "999", X_NOW_MS - 500, "message request"),
+        ]
+    )
+    state = social_notif_common.empty_state()
+
+    records = x_social_notifs.x_dm_ledger_records(payload, X_SELF_ID, state, X_NOW_MS)
+
+    assert [
+        (r["conversation_type"], r["conversation_id"], r["conversation_name"], r["message_id"], r["from_me"], r["sender_name"], r["text"], r["reply_to_message_id"])
+        for r in records
+    ] == [
+        ("dm", one_to_one, "Contact", "2", False, "Contact", "question?", None),
+        ("dm", one_to_one, "Contact", "3", True, "me", "answer", "2"),
+        ("group", X_GROUP_ID, "Trip planning", "5", True, "me", "me", None),
+    ]
+    assert {key: cursor.item_id for key, cursor in state["x_dm_ledger"].items()} == {one_to_one: "3", X_GROUP_ID: "5"}
+
+    payload["inbox_initial_state"]["entries"].append(
+        x_legacy_message(7, one_to_one, X_SELF_ID, X_NOW_MS - 100, "follow-up", recipient_id=X_CONTACT_ID)
+    )
+    again = x_social_notifs.x_dm_ledger_records(payload, X_SELF_ID, state, X_NOW_MS)
+    assert [r["message_id"] for r in again] == ["7"]
+
+
+def test_x_chat_ledger_records_encrypted_messages_missing_from_legacy() -> None:
+    state = social_notif_common.empty_state()
+    item = x_chat_item(
+        [
+            x_chat_message(10, X_CONTACT_ID),  # only visible in X Chat
+            x_chat_message(20, X_SELF_ID),  # the user's reply, only in X Chat
+            x_chat_message(30, X_SELF_ID, encrypted=False),  # recorded from the legacy inbox
+            x_chat_message(40, X_SELF_ID),  # mirrored into the legacy inbox
+        ],
+        read_through=10,
+    )
+    conversation_key = f"{X_CONTACT_ID}-{X_SELF_ID}"
+
+    records = x_social_notifs.x_chat_ledger_records(item, X_SELF_ID, state, {"40"}, now_ms=1_000)
+
+    assert [
+        (r["conversation_type"], r["conversation_id"], r["conversation_name"], r["message_id"], r["timestamp_ms"], r["from_me"], r["sender_name"], r["text"])
+        for r in records
+    ] == [
+        ("dm", conversation_key, "Contact", "10", 100, False, "Contact", None),
+        ("dm", conversation_key, "Contact", "20", 200, True, "me", None),
+    ]
+    # The cursor passes the messages recorded from the legacy inbox too.
+    assert state["x_chat_ledger"][conversation_key].item_id == "40"
+    assert x_social_notifs.x_chat_ledger_records(item, X_SELF_ID, state, {"40"}, now_ms=1_000) == []

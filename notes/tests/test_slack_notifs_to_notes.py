@@ -39,6 +39,7 @@ class FakeSlack:
         self.threads: dict[tuple[str, str], list[dict[str, Any]]] = {}
         self.activity: list[dict[str, Any]] = []
         self.muted: dict[str, Any] = {}
+        self.search_matches: list[dict[str, Any]] = []
         self.calls: list[tuple[str, dict[str, str]]] = []
 
     def add_conversation(
@@ -91,6 +92,10 @@ class FakeSlack:
             return {"ok": True, "messages": parent + replies, "has_more": False}
         if method == "activity.feed":
             return {"ok": True, "items": self.activity}
+        if method == "search.messages":
+            assert params["query"].startswith(f"from:<@{SELF_ID}> after:")
+            matches = sorted(self.search_matches, key=lambda match: Decimal(match["ts"]), reverse=True)
+            return {"ok": True, "messages": {"matches": matches, "paging": {"pages": 1}}}
         raise AssertionError(f"Unexpected Slack method {method}")
 
     @staticmethod
@@ -296,6 +301,59 @@ def test_ledger_records_both_sides_of_recent_human_dms() -> None:
     assert again == []
 
 
+def search_match(channel: dict[str, Any], at: str, text: str, *, thread_ts: str | None = None, user: str = SELF_ID) -> dict[str, Any]:
+    permalink = f"https://{DOMAIN}.slack.com/archives/{channel['id']}/p{at.replace('.', '')}"
+    if thread_ts is not None:
+        permalink += f"?thread_ts={thread_ts}&cid={channel['id']}"
+    return {"type": "message", "user": user, "ts": at, "text": text, "channel": channel, "permalink": permalink}
+
+
+def test_own_messages_outside_dms_are_recorded_once_from_search() -> None:
+    fake = FakeSlack()
+    fake.members["G0000GROUP"] = [SELF_ID, "U0000ALICE", "U00000BOB0"]
+    general = {"id": "C000000GEN", "is_channel": True, "is_im": False, "is_mpim": False}
+    group_dm = {"id": "G0000GROUP", "is_channel": False, "is_im": False, "is_mpim": True}
+    one_to_one = {"id": "D0000ALICE", "is_channel": False, "is_im": True, "is_mpim": False}
+    fake.search_matches = [
+        search_match(general, ts(8 * 86400), "older than the first window"),
+        search_match(general, ts(3000), "thread answer", thread_ts=ts(4000)),
+        search_match(group_dm, ts(2000), "see you there"),
+        search_match(one_to_one, ts(1000), "a DM, recorded from history"),
+    ]
+    workspace = slack.SlackWorkspace(fake, DOMAIN)
+    own_state: dict[str, Any] = {}
+
+    records = slack.collect_own_group_messages(workspace, own_state, NOW)
+
+    assert [
+        (r["conversation_type"], r["conversation_id"], r["conversation_name"], r["from_me"], r["text"], r["reply_to_message_id"])
+        for r in records
+    ] == [
+        ("group", "C000000GEN", "general", True, "thread answer", ts(4000)),
+        ("group", "G0000GROUP", "Alice, Bob B", True, "see you there", None),
+    ]
+    assert own_state["searched_through_ts"] == ts(0)
+
+    # The next run, an hour later, searches over the last run again without
+    # recording twice, and finds a reply that search indexed late.
+    fake.search_matches.append(search_match(general, ts(500), "indexed late"))
+    later = slack.collect_own_group_messages(workspace, own_state, NOW.replace(hour=13))
+    assert [r["text"] for r in later] == ["indexed late"]
+    assert own_state["recorded"] == sorted(f"{channel}/{at}" for channel, at in (("C000000GEN", ts(3000)), ("G0000GROUP", ts(2000)), ("C000000GEN", ts(500))))
+
+    # Keys older than the next run's overlap are dropped.
+    assert slack.collect_own_group_messages(workspace, own_state, NOW.replace(day=6)) == []
+    assert own_state["recorded"] == []
+
+
+def test_slack_search_day_starts_a_day_before_the_window() -> None:
+    fake = FakeSlack()
+    workspace = slack.SlackWorkspace(fake, DOMAIN)
+    workspace.own_messages_since(ts(0))
+    queries = [params["query"] for method, params in fake.calls if method == "search.messages"]
+    assert queries == [f"from:<@{SELF_ID}> after:2026-12-03"]
+
+
 class FakeSession:
     def __init__(self, fake: FakeSlack) -> None:
         self.call = fake
@@ -314,6 +372,7 @@ def test_run_appends_inbox_line_and_message_note(tmp_path: Path, monkeypatch: py
     monkeypatch.setattr(slack, "LOG_PATH", tmp_path / "slack.log")
     monkeypatch.setattr(slack, "STATE_PATH", tmp_path / "state.json")
     monkeypatch.setattr(slack, "DM_LEDGER_STATE_PATH", tmp_path / "ledger-state.json")
+    monkeypatch.setattr(slack, "OWN_MESSAGES_STATE_PATH", tmp_path / "own-messages-state.json")
     monkeypatch.setattr(slack, "open_slack_session", lambda domain, now: FakeSession(fake))
     monkeypatch.setattr(
         slack, "send_persistent_desktop_notification", lambda **kwargs: desktop_notifications.append(kwargs)
