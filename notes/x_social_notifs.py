@@ -85,6 +85,17 @@ def parse_x_self_user_id(twid_cookie: str) -> str:
     return match.group(1)
 
 
+# The legacy web client lists its bundles on the page. The x-web client that
+# replaced it on 10 Dec 2026 lists one entry script, which imports chunks from
+# its assets/ folder; the bearer token is in one of those chunks.
+LEGACY_WEB_SCRIPT_RE = re.compile(
+    r"https://abs\.twimg\.com/responsive-web/client-web/[^\"<>]+?\.js"
+)
+X_WEB_ENTRY_SCRIPT_RE = re.compile(r"https://abs\.twimg\.com/x-web/x-web/[^\"'<> ]+?\.js")
+X_WEB_CHUNK_RE = re.compile(r"""["'(]\.?/?(assets/[A-Za-z0-9_.-]+\.js)["')]""")
+BEARER_TOKEN_RE = re.compile(r"Bearer ([A-Za-z0-9%_-]+)")
+
+
 def fetch_x_bearer_token(session: requests.Session, cookie_header: str) -> str:
     response = session.get(
         X_BOOTSTRAP_URL,
@@ -96,19 +107,21 @@ def fetch_x_bearer_token(session: requests.Session, cookie_header: str) -> str:
             f"X bootstrap returned HTTP {response.status_code}: {response.text[:500]}"
         )
 
-    scripts = sorted(
-        set(
-            re.findall(
-                r"https://abs\.twimg\.com/responsive-web/client-web/[^\"<>]+?\.js",
-                response.text,
-            )
-        ),
+    legacy_scripts = sorted(
+        set(LEGACY_WEB_SCRIPT_RE.findall(response.text)),
         key=lambda url: ("main." not in url, url),
     )
-    if not scripts:
+    entry_scripts = sorted(set(X_WEB_ENTRY_SCRIPT_RE.findall(response.text)))
+    pending = list(legacy_scripts or entry_scripts)
+    if not pending:
         raise RuntimeError("X bootstrap page did not include web app scripts")
 
-    for script_url in scripts:
+    fetched: set[str] = set()
+    while pending:
+        script_url = pending.pop(0)
+        if script_url in fetched:
+            continue
+        fetched.add(script_url)
         script_response = session.get(
             script_url,
             headers={"User-Agent": USER_AGENT},
@@ -118,9 +131,15 @@ def fetch_x_bearer_token(session: requests.Session, cookie_header: str) -> str:
             raise RuntimeError(
                 f"X script returned HTTP {script_response.status_code}: {script_url}"
             )
-        match = re.search(r"Bearer ([A-Za-z0-9%_-]+)", script_response.text)
+        match = BEARER_TOKEN_RE.search(script_response.text)
         if match:
             return match.group(1)
+        if script_url in entry_scripts:
+            base_url = script_url.rsplit("/", 1)[0]
+            pending.extend(
+                f"{base_url}/{chunk}"
+                for chunk in sorted(set(X_WEB_CHUNK_RE.findall(script_response.text)))
+            )
 
     raise RuntimeError("Could not find X bearer token in web app scripts")
 

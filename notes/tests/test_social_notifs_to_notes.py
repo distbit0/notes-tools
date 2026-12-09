@@ -619,3 +619,42 @@ def test_x_chat_ledger_keeps_only_the_users_own_group_messages() -> None:
     assert [(r["conversation_type"], r["conversation_id"], r["message_id"], r["from_me"]) for r in records] == [
         ("group", "g123", "20", True)
     ]
+
+
+def test_x_bearer_token_is_found_in_an_x_web_chunk() -> None:
+    entry = "https://abs.twimg.com/x-web/x-web/entry-client-AAAA.js"
+    pages = {
+        x_social_notifs.X_BOOTSTRAP_URL: f'<script type="module" src="{entry}"></script>',
+        entry: 'import{a as b}from"./assets/One.js";import{c}from"./assets/Two.js";',
+        "https://abs.twimg.com/x-web/x-web/assets/One.js": "no token here",
+        "https://abs.twimg.com/x-web/x-web/assets/Two.js": 'headers:{authorization:"Bearer TOKEN%3Dabc"}',
+    }
+    requested = []
+
+    class Session:
+        def get(self, url, **_kwargs):
+            requested.append(url)
+            response = Mock()
+            response.status_code = 200
+            response.text = pages[url]
+            return response
+
+    assert x_social_notifs.fetch_x_bearer_token(Session(), "cookie") == "TOKEN%3Dabc"
+    assert requested[-1].endswith("assets/Two.js")
+
+
+def test_x_bearer_token_still_reads_the_legacy_client_bundle() -> None:
+    main = "https://abs.twimg.com/responsive-web/client-web/main.1234.js"
+    pages = {
+        x_social_notifs.X_BOOTSTRAP_URL: f'<script src="{main}"></script>',
+        main: '"Bearer LEGACY"',
+    }
+
+    class Session:
+        def get(self, url, **_kwargs):
+            response = Mock()
+            response.status_code = 200
+            response.text = pages[url]
+            return response
+
+    assert x_social_notifs.fetch_x_bearer_token(Session(), "cookie") == "LEGACY"
