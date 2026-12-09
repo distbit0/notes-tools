@@ -241,7 +241,11 @@ def site_key(url: str) -> str:
     if segments is None:
         return host
     path_parts = [part.lower() for part in parts.path.split("/") if part][:segments]
-    return "/".join([host, *path_parts])
+    key = "/".join([host, *path_parts])
+    if len(path_parts) < segments and parts.query:
+        # The path is too short to name a site, so the query does (lesswrong.com/feed.xml?userId=…).
+        key += "?" + "&".join(sorted(parts.query.lower().split("&")))
+    return key
 
 
 def feed_key(url: str) -> str:
@@ -494,6 +498,15 @@ def substack_alias(session: requests.Session, url: str) -> str | None:
     return f"https://{subdomain.group(1)}.substack.com/" if subdomain else None
 
 
+def listed_feed_url(session: requests.Session, url: str) -> str | None:
+    """The listed URL itself, after redirects, when it is a feed rather than a page."""
+    try:
+        response = fetch(session, url)
+    except PageError:
+        return None
+    return response.url if parsed_feed(response) is not None else None
+
+
 def discover_feed(session: requests.Session, url: str, web: "InoreaderWeb | None" = None) -> Discovery:
     """Platform URLs first, then Inoreader's feed search, then the site's own feed links and common feed
     paths. A site with none of these comes back feedless, for a web feed."""
@@ -504,6 +517,10 @@ def discover_feed(session: requests.Session, url: str, web: "InoreaderWeb | None
         platform = platform_feed(session, url)
         if platform is not None:
             return platform
+        listed_feed = listed_feed_url(session, url)
+        if listed_feed:
+            # Matched by the feed alone: a network's shows all link the same website.
+            return Discovery(feed_url=listed_feed, page_url=listed_feed)
         discovery = None
         if web is not None:
             for feed_url in web.search_feeds(url):

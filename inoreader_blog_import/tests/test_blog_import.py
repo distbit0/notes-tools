@@ -239,3 +239,21 @@ def test_substack_alias_reads_only_the_publications_own_subdomain():
             '<script>window._analyticsConfig = JSON.parse("{\\"properties\\":{\\"subdomain\\":\\"rychappell\\"}}")</script>')
     config = bi.SUBSTACK_ANALYTICS_CONFIG.search(page)
     assert bi.SUBSTACK_SUBDOMAIN.search(config.group(1)).group(1) == "rychappell"
+
+
+def test_shared_host_feeds_identified_by_query_are_different_sites():
+    """LessWrong's per-author feeds differ only in the query; one author's feed must not match another's."""
+    followed = bi.FollowedSites([bi.Subscription("https://www.lesswrong.com/feed.xml?userId=f7Mag7bDZKv59Bsaw", "https://www.lesswrong.com", "LessWrong")])
+    assert followed.match_site("https://www.lesswrong.com/feed.xml?userId=pnFbJAtNHGDK8PHQx") is None
+    assert followed.match_site("https://www.lesswrong.com/feed.xml?userId=f7Mag7bDZKv59Bsaw") == "LessWrong"
+    assert bi.site_key("https://www.greaterwrong.com/users/steve2152?show=posts&format=rss") == "greaterwrong.com/users/steve2152"
+
+
+def test_listed_feed_is_matched_by_feed_not_by_its_website(tmp_path):
+    """Podcasts of one network link the same website; following one show must not count as following another."""
+    config = make_config(tmp_path, "https://feeds.megaphone.fm/history102\n")
+    followed = [bi.Subscription("https://feeds.megaphone.fm/secondopinion", "https://www.turpentine.co/", "Lifers")]
+    discoveries = {"https://feeds.megaphone.fm/history102": bi.Discovery(feed_url="https://feeds.megaphone.fm/history102", page_url="https://feeds.megaphone.fm/history102")}
+    client = StubClient(followed)
+    report = bi.run(config, client, dry_run=False, discover=stub_discover(discoveries))
+    assert client.subscribed == ["https://feeds.megaphone.fm/history102"] and not report.already_followed
