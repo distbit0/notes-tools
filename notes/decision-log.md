@@ -68,7 +68,7 @@
 - Slack: one `search.messages` query, `from:<@self>`, per run covers channels, group DMs and thread replies, which conversation history omits. Search indexing can lag, so each run searches a day behind the previous run and skips the messages it already recorded (`~/.local/state/slack-own-messages-ledger-state.json`).
 - Signal: the user's group sends arrive as sync messages in the same archives as their DMs. Those in archives processed before 10 Dec 2026 were added once.
 - X: from the two DM inbox responses the collectors already fetch, so no extra request. Both sides of one-to-one DMs and the user's own group DM messages; the legacy inbox has their text. X Chat messages the legacy inbox lacks are recorded with sender and time but no text, since only their plaintext envelope is decoded; X Chat's encryption flag is not used to pick them, because on 10 Dec it was false on a message that never reached the legacy inbox. A message mirrored into the legacy inbox is recorded from there, with its text.
-- Discord DMs are not recorded: Discord polling has been off since 24 Jul 2026 at the user's request, so Discord produces no inbox lines either.
+- Discord: the importer records both sides of one-to-one DMs (not group DMs or server channels) in the same loop as its notifications, with its own per-channel cursor. Its polling has been off since 24 Jul 2026 at the user's request, so nothing is recorded and Discord produces no inbox lines until the user turns it back on.
 
 ## X Chat encrypted DMs need their own collector
 

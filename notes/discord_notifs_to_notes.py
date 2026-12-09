@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -11,6 +11,7 @@ import requests
 import websockets
 from loguru import logger
 
+import dm_ledger
 from discord_auth import load_discord_auth_token
 from message_notif_logging import (
     MessageLogEntry,
@@ -32,6 +33,10 @@ DISCORD_POLLING_ENABLED = False
 NOTES_FILE = Path.home() / "notes/inbox-index.md"
 LOG_PATH = Path(__file__).with_name("discord-notifs.log")
 STATE_PATH = Path.home() / ".local/state/discord-notifs-state.json"
+# Newest message id recorded per DM channel in the DM ledger.
+DM_LEDGER_STATE_PATH = Path.home() / ".local/state/discord-dm-ledger-state.json"
+# A DM channel with no ledger entry yet is recorded from this far back.
+DM_LEDGER_INITIAL_LOOKBACK_MS = 7 * 24 * 60 * 60 * 1000
 
 DISCORD_EPOCH_MS = 1420070400000
 
@@ -70,6 +75,7 @@ class DiscordMessage:
 class DiscordDMChannel:
     channel_id: int
     last_message_id: int | None = None
+    recipient_name: str | None = None
 
 
 class DiscordApi(Protocol):
@@ -121,6 +127,10 @@ def parse_non_negative_int(value: Any, *, field_name: str) -> int:
 
 def snowflake_timestamp_ms(message_id: int) -> int:
     return (message_id >> 22) + DISCORD_EPOCH_MS
+
+
+def first_snowflake_at(timestamp_ms: int) -> int:
+    return (timestamp_ms - DISCORD_EPOCH_MS) << 22
 
 
 def message_sort_key(message: DiscordMessage) -> tuple[int, int]:
@@ -474,9 +484,18 @@ def parse_dm_channel_payload(
             recipient = candidate
             break
 
+    recipient_name = next(
+        (
+            name.strip()
+            for name in (recipient.get("global_name"), recipient.get("username"))
+            if isinstance(name, str) and name.strip()
+        ),
+        None,
+    )
     return DiscordDMChannel(
         channel_id=channel_id,
         last_message_id=last_message_id,
+        recipient_name=recipient_name,
     )
 
 
@@ -754,9 +773,71 @@ class DiscordHttpApi:
         return display_name
 
 
+@dataclass
+class DmLedger:
+    """Collects both sides of each one-to-one DM, read or unread, for dm_ledger."""
+
+    latest_message_ids: dict[str, int]
+    since_message_id: int
+    records: list[dict[str, Any]] = field(default_factory=list)
+
+    def recorded_through(self, channel_id: int) -> int:
+        return self.latest_message_ids.get(str(channel_id), self.since_message_id)
+
+    def add(
+        self, message: DiscordMessage, channel: DiscordDMChannel, self_user_id: int
+    ) -> None:
+        if message.message_id <= self.recorded_through(channel.channel_id):
+            return
+        self.latest_message_ids[str(channel.channel_id)] = message.message_id
+        from_me = message.sender_id == self_user_id
+        reply_id = message.reply.message_id if message.reply is not None else None
+        self.records.append(
+            dm_ledger.ledger_record(
+                conversation_id=str(channel.channel_id),
+                conversation_name=(
+                    channel.recipient_name
+                    or (None if from_me else message.sender_name)
+                    or f"DM {channel.channel_id}"
+                ),
+                message_id=str(message.message_id),
+                timestamp_ms=message.timestamp_ms,
+                from_me=from_me,
+                sender_name="me" if from_me else message.sender_name,
+                text=discord_message_text(message),
+                reply_to_message_id=reply_id,
+            )
+        )
+
+
+def load_dm_ledger(path: Path, now_ms: int) -> DmLedger:
+    latest_message_ids = (
+        json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    )
+    if not isinstance(latest_message_ids, dict) or not all(
+        isinstance(value, int) for value in latest_message_ids.values()
+    ):
+        raise RuntimeError(f"Invalid Discord DM ledger state: {path}")
+    return DmLedger(
+        latest_message_ids=latest_message_ids,
+        since_message_id=first_snowflake_at(now_ms - DM_LEDGER_INITIAL_LOOKBACK_MS),
+    )
+
+
+def save_dm_ledger(path: Path, ledger: DmLedger) -> None:
+    # Appending first means a crash before the state write only repeats records.
+    dm_ledger.append_records("discord", ledger.records)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(ledger.latest_message_ids, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+
+
 def collect_notifications(
     api: DiscordApi,
     state: dict[str, dict[int, MessageCursor]],
+    ledger: DmLedger | None = None,
 ) -> tuple[list[DiscordNotification], dict[str, dict[int, MessageCursor]]]:
     notifications: list[DiscordNotification] = []
     self_user_id = api.current_user_id()
@@ -768,9 +849,16 @@ def collect_notifications(
             read_state_last_message_ids=read_state_last_message_ids,
             channel=channel,
         )
-        fetch_after_message_id = last_read_message_id
-        if dm_cursor is not None and dm_cursor.message_id > fetch_after_message_id:
-            fetch_after_message_id = dm_cursor.message_id
+        notify_after_message_id = last_read_message_id
+        if dm_cursor is not None and dm_cursor.message_id > notify_after_message_id:
+            notify_after_message_id = dm_cursor.message_id
+        # The ledger also wants messages the user has read or sent, which the
+        # notification cursor has already passed.
+        fetch_after_message_id = notify_after_message_id
+        if ledger is not None:
+            fetch_after_message_id = min(
+                fetch_after_message_id, ledger.recorded_through(channel.channel_id)
+            )
 
         new_messages = api.channel_messages_after(
             channel.channel_id, fetch_after_message_id
@@ -784,8 +872,13 @@ def collect_notifications(
             continue
 
         for message in new_messages:
+            if ledger is not None:
+                ledger.add(message, channel, self_user_id)
             update_state_cursor(state, "dm", build_message_cursor(message))
-            if message.sender_id == self_user_id:
+            if (
+                message.message_id <= notify_after_message_id
+                or message.sender_id == self_user_id
+            ):
                 continue
             if not message_is_unread(
                 message_id=message.message_id,
@@ -863,7 +956,8 @@ def run() -> int:
 
     api = DiscordHttpApi(token)
     state = load_state(STATE_PATH)
-    notifications, next_state = collect_notifications(api, state)
+    ledger = load_dm_ledger(DM_LEDGER_STATE_PATH, int(time.time() * 1000))
+    notifications, next_state = collect_notifications(api, state, ledger)
 
     if not notifications:
         logger.info("No new Discord DMs or mentions")
@@ -871,6 +965,7 @@ def run() -> int:
         if deleted_message_notes:
             logger.info(f"Deleted {len(deleted_message_notes)} unlinked message notes")
         save_state(STATE_PATH, next_state)
+        save_dm_ledger(DM_LEDGER_STATE_PATH, ledger)
         return 0
 
     for notification in notifications:
@@ -888,6 +983,7 @@ def run() -> int:
         [notification.message for notification in notifications],
     )
     save_state(STATE_PATH, next_state)
+    save_dm_ledger(DM_LEDGER_STATE_PATH, ledger)
 
     logger.info("Processed Discord notifications")
     return 0

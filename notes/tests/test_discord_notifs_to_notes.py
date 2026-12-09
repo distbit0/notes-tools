@@ -389,3 +389,82 @@ def test_brave_discord_auth_token_is_live() -> None:
     token = discord_auth.load_discord_auth_token()
 
     assert discord_auth.discord_token_is_valid(token)
+
+
+def test_dm_ledger_records_both_sides_without_repeating_notifications() -> None:
+    channel = discord_notifs_to_notes.DiscordDMChannel(channel_id=10, last_message_id=5 << 22, recipient_name="Alice")
+    read_incoming = make_message(channel_id=10, sender_id=200, sender_name="Alice", message_id=3 << 22, content="read on phone")
+    own_reply = make_message(channel_id=10, sender_id=100, sender_name="Me", message_id=4 << 22, content="my reply")
+    unread_incoming = make_message(channel_id=10, sender_id=200, sender_name="Alice", message_id=5 << 22, content="new")
+    history = [read_incoming, own_reply, unread_incoming]
+    fetches = []
+
+    class FakeApi:
+        def current_user_id(self) -> int:
+            return 100
+
+        def read_state_last_message_ids(self) -> dict[int, int]:
+            return {10: 4 << 22}
+
+        def dm_channels(self) -> list[discord_notifs_to_notes.DiscordDMChannel]:
+            return [channel]
+
+        def recent_channel_messages(self, channel_id: int, *, limit: int) -> list[discord_notifs_to_notes.DiscordMessage]:
+            return history[-limit:]
+
+        def channel_messages_after(self, channel_id: int, after_message_id: int) -> list[discord_notifs_to_notes.DiscordMessage]:
+            fetches.append(after_message_id)
+            return [message for message in history if message.message_id > after_message_id]
+
+        def recent_mentions(self, *, before_message_id: int | None, limit: int) -> list[discord_notifs_to_notes.DiscordMessage]:
+            return []
+
+    cursor = discord_notifs_to_notes.MessageCursor(chat_id=10, sender_id=100, timestamp_ms=1, message_id=4 << 22)
+    state = {"dm": {10: cursor}, "mention": {}}
+    ledger = discord_notifs_to_notes.DmLedger(latest_message_ids={"10": 2 << 22}, since_message_id=0)
+
+    notifications, state = discord_notifs_to_notes.collect_notifications(FakeApi(), state, ledger)
+
+    # The ledger reaches back past the notification cursor; only the unread message notifies.
+    assert fetches == [2 << 22]
+    assert [notification.message.raw_text for notification in notifications] == ["new"]
+    assert [
+        (r["conversation_type"], r["conversation_id"], r["conversation_name"], r["from_me"], r["sender_name"], r["text"])
+        for r in ledger.records
+    ] == [
+        ("dm", "10", "Alice", False, "Alice", "read on phone"),
+        ("dm", "10", "Alice", True, "me", "my reply"),
+        ("dm", "10", "Alice", False, "Alice", "new"),
+    ]
+    assert ledger.latest_message_ids == {"10": 5 << 22}
+
+    ledger.records.clear()
+    again, _ = discord_notifs_to_notes.collect_notifications(FakeApi(), state, ledger)
+    assert again == [] and ledger.records == []
+    assert fetches[-1] == 5 << 22
+
+
+def test_dm_channel_payload_keeps_the_recipients_name() -> None:
+    channel = discord_notifs_to_notes.parse_dm_channel_payload(
+        {
+            "type": 1,
+            "id": "10",
+            "last_message_id": "20",
+            "recipients": [{"id": "200", "global_name": "Alice", "username": "alice"}],
+        },
+        self_user_id=100,
+    )
+    assert channel.recipient_name == "Alice"
+
+
+def test_dm_ledger_state_round_trips_and_appends_first(tmp_path, private_dm_ledger_dir) -> None:
+    state_path = tmp_path / "discord-ledger-state.json"
+    ledger = discord_notifs_to_notes.load_dm_ledger(state_path, now_ms=discord_notifs_to_notes.DISCORD_EPOCH_MS + 10 * 24 * 3600 * 1000)
+    assert ledger.since_message_id == (3 * 24 * 3600 * 1000) << 22
+    ledger.latest_message_ids["10"] = 5 << 22
+    ledger.records.append({"conversation_id": "10", "message_id": "1"})
+
+    discord_notifs_to_notes.save_dm_ledger(state_path, ledger)
+
+    assert discord_notifs_to_notes.load_dm_ledger(state_path, now_ms=0).latest_message_ids == {"10": 5 << 22}
+    assert (private_dm_ledger_dir / "discord.jsonl").read_text(encoding="utf-8").count("\n") == 1
