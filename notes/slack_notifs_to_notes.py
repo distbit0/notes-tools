@@ -1,5 +1,6 @@
-"""Saves unread Slack DMs, mentions and followed-thread replies from one
-workspace as notes and desktop notifications.
+"""Saves unread Slack DMs, mentions, followed-thread replies and the other
+Activity items Slack badges, from one workspace, as notes and desktop
+notifications.
 
 Reads as the Slack web client, with the session token that the user's Slack
 sign-in in Brave yields on every run, and never changes Slack read state. Also
@@ -50,8 +51,9 @@ SLACK_WORKSPACE_DOMAIN_ENV = "SLACK_WORKSPACE_DOMAIN"
 NOTES_FILE = Path.home() / "notes/inbox-index.md"
 LOG_PATH = Path(__file__).with_name("slack-notifs.log")
 STATE_PATH = Path.home() / ".local/state/slack-notifs-state.json"
-# Per-conversation (dm, mention) or per-thread (thread) cursors of notified messages.
-STATE_KINDS = ("dm", "mention", "thread")
+# Cursors of what was notified: per conversation (dm, mention), per thread
+# (thread) and per Activity item (activity).
+STATE_KINDS = ("dm", "mention", "thread", "activity")
 # Newest message ts recorded per one-to-one DM in the ledger.
 DM_LEDGER_STATE_PATH = Path.home() / ".local/state/slack-dm-ledger-state.json"
 # A DM with no ledger entry yet is recorded from this far back.
@@ -60,8 +62,8 @@ DM_LEDGER_INITIAL_LOOKBACK = timedelta(days=7)
 # last search ran, and the messages it recorded that the next one may see again.
 OWN_MESSAGES_STATE_PATH = Path.home() / ".local/state/slack-own-messages-ledger-state.json"
 OWN_MESSAGES_SEARCH_OVERLAP = timedelta(days=1)
-# The activity feed keeps read items too; unread mentions and thread replies
-# older than this are not looked for.
+# The activity feed keeps read items too; unread items older than this are not
+# looked for.
 ACTIVITY_LOOKBACK = timedelta(days=30)
 
 # Signed-in workspace pages embed the web client's token. This one does nothing
@@ -75,6 +77,27 @@ MENTION_ACTIVITY_TYPES = ("at_user", "at_user_group", "unjoined_channel_mention"
 # Replies in threads the user follows (started, replied in or was mentioned in),
 # one bundle per thread.
 THREAD_ACTIVITY_TYPE = "thread_v2"
+# The other kinds of Activity item that Slack's web client counts in its
+# Activity badge for this account (checked against its experiment assignments
+# on 10 Dec 2026), less @channel/@here and bot DMs, which are out of scope.
+# Their item shapes are not all known, so each is notified only as what it is,
+# linked to its message when the item names one.
+ACTIVITY_ALERT_TYPES = {
+    "internal_channel_invite": "added you to a channel",
+    "quietly_added_to_channel": "added you to a channel",
+    "external_channel_invite": "Slack Connect channel invitation",
+    "external_dm_invite": "Slack Connect DM invitation",
+    "shared_workspace_invite": "shared workspace invitation",
+    "keyword": "message with one of your keywords",
+    "channel": "new post in a channel you get every post from",
+    "list_user_mentioned": "mentioned you in a list",
+    "list_record_assigned": "assigned you a list item",
+    "list_record_edited": "edited a list item you follow",
+    "list_todo_notification": "list to-do",
+    "saved_reminder": "reminder due",
+    "prejoin_dm_welcome_party_alert": "welcome alert",
+    "generic_system_alert": "system alert",
+}
 # Plain messages, shared files, thread replies also sent to the channel, and /me.
 MESSAGE_SUBTYPES = frozenset({None, "file_share", "thread_broadcast", "me_message"})
 SLACKBOT_USER_ID = "USLACKBOT"
@@ -118,6 +141,22 @@ class UnreadThread:
     channel_id: str
     thread_ts: str
     min_unread_ts: str
+
+
+@dataclass(frozen=True)
+class ActivityAlert:
+    key: str
+    kind: str
+    feed_ts: str
+    # The link to the item's message, when the item names one.
+    message_url: str | None
+
+
+@dataclass(frozen=True)
+class UnreadActivity:
+    mentions: list[MentionRef]
+    threads: list[UnreadThread]
+    alerts: list[ActivityAlert]
 
 
 @dataclass(frozen=True)
@@ -361,13 +400,28 @@ class SlackWorkspace:
             parent = by_ts.get(mention.thread_ts)
         return by_ts.get(mention.ts), parent
 
-    def unread_activity(self, since_ts: str) -> tuple[list[MentionRef], list[UnreadThread]]:
+    def activity_alert(self, item: dict[str, Any]) -> ActivityAlert:
+        """Reads only what every Activity item carries, plus the message
+        reference that message-based items carry."""
+        message = item["item"].get("message") or {}
+        url = None
+        if message.get("channel") and message.get("ts"):
+            url = message_url(self.domain, message["channel"], valid_ts(message["ts"]), message.get("thread_ts"))
+        return ActivityAlert(
+            key=require_string(item.get("key"), field_name="activity item key"),
+            kind=item["item"]["type"],
+            feed_ts=valid_ts(item.get("feed_ts")),
+            message_url=url,
+        )
+
+    def unread_activity(self, since_ts: str) -> UnreadActivity:
         mentions: list[MentionRef] = []
         threads: list[UnreadThread] = []
+        alerts: list[ActivityAlert] = []
         cursor = ""
         while True:
             params = {
-                "types": ",".join((*MENTION_ACTIVITY_TYPES, THREAD_ACTIVITY_TYPE)),
+                "types": ",".join((*MENTION_ACTIVITY_TYPES, THREAD_ACTIVITY_TYPE, *ACTIVITY_ALERT_TYPES)),
                 "mode": "chrono_reads_and_unreads",
                 "limit": "50",
             }
@@ -397,9 +451,11 @@ class SlackWorkspace:
                             min_unread_ts=valid_ts(entry.get("min_unread_ts")),
                         )
                     )
+                elif inner["type"] in ACTIVITY_ALERT_TYPES:
+                    alerts.append(self.activity_alert(item))
             cursor = next_cursor(payload)
             if not cursor or not items or ts_value(items[-1]["feed_ts"]) < ts_value(since_ts):
-                return sorted(mentions, key=lambda mention: ts_value(mention.ts)), threads
+                return UnreadActivity(sorted(mentions, key=lambda mention: ts_value(mention.ts)), threads, alerts)
 
     def user(self, user_id: str) -> SlackUser:
         if user_id not in self._users:
@@ -755,6 +811,43 @@ def collect_thread_replies(
     return notifications
 
 
+def collect_activity_alerts(
+    workspace: SlackWorkspace,
+    alerts: list[ActivityAlert],
+    state: dict[str, dict[str, str]],
+) -> list[SlackNotification]:
+    """The other unread Activity items, each notified once per change.
+    state["activity"] keeps the feed_ts handled per unread item."""
+    notifications: list[SlackNotification] = []
+    for alert in alerts:
+        cursor = state["activity"].get(alert.key)
+        if cursor is not None and ts_value(alert.feed_ts) <= ts_value(cursor):
+            continue
+        description = ACTIVITY_ALERT_TYPES[alert.kind]
+        label = format_notification_label(sender_name="Slack", raw_text=description)
+        url = alert.message_url or f"https://{workspace.domain}.slack.com/"
+        notifications.append(
+            SlackNotification(
+                label=label,
+                url=url,
+                message=MessageLogEntry(
+                    source="slack",
+                    kind=alert.kind,
+                    label=label,
+                    url=url,
+                    conversation_id=alert.key,
+                    conversation_name="Activity",
+                    sender_name="Slack",
+                    message_id=alert.feed_ts,
+                    timestamp_ms=ts_to_ms(alert.feed_ts),
+                    raw_text=description,
+                ),
+            )
+        )
+    state["activity"] = {alert.key: alert.feed_ts for alert in alerts}
+    return notifications
+
+
 def thread_ts_from_permalink(permalink: str) -> str | None:
     thread_ts = parse_qs(urlparse(permalink).query).get("thread_ts")
     return valid_ts(thread_ts[0]) if thread_ts else None
@@ -824,17 +917,18 @@ def collect(
         ledger_state,
         ms_to_ts(int((now - DM_LEDGER_INITIAL_LOOKBACK).timestamp() * 1000)),
     )
-    mentions, threads = workspace.unread_activity(
+    activity = workspace.unread_activity(
         ms_to_ts(int((now - ACTIVITY_LOOKBACK).timestamp() * 1000))
     )
     mention_notifications = collect_mentions(
-        workspace, mentions, {count.channel_id for count in counts}, state
+        workspace, activity.mentions, {count.channel_id for count in counts}, state
     )
-    thread_notifications = collect_thread_replies(workspace, threads, state)
+    thread_notifications = collect_thread_replies(workspace, activity.threads, state)
+    alert_notifications = collect_activity_alerts(workspace, activity.alerts, state)
     # A mention in a thread reply, or a DM thread reply also sent to the
     # conversation, reaches more than one collector; the first one keeps it.
     unique_notifications: dict[tuple[str, str], SlackNotification] = {}
-    for notification in dm_notifications + mention_notifications + thread_notifications:
+    for notification in dm_notifications + mention_notifications + thread_notifications + alert_notifications:
         message_key = (notification.message.conversation_id, notification.message.message_id)
         unique_notifications.setdefault(message_key, notification)
     notifications = sorted(
@@ -921,7 +1015,7 @@ def run() -> int:
             [notification.message for notification in notifications],
         )
     else:
-        logger.info("No new Slack DMs, mentions or thread replies")
+        logger.info("No new Slack DMs, mentions, thread replies or other Activity items")
         deleted_message_notes = delete_unlinked_message_notes(NOTES_FILE.parent)
         if deleted_message_notes:
             logger.info(f"Deleted {len(deleted_message_notes)} unlinked message notes")

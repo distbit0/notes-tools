@@ -362,6 +362,52 @@ def test_dm_thread_replies_are_labelled_like_dms_and_not_doubled() -> None:
     ]
 
 
+def test_other_badged_activity_items_are_notified_once_per_change() -> None:
+    fake = FakeSlack()
+    invite_ts = ts(600)
+    # As activity.feed returns a channel invitation.
+    invite = {
+        "is_unread": True,
+        "feed_ts": invite_ts,
+        "key": f"internal_channel_invite-C000000GEN-{invite_ts}",
+        "item": {
+            "type": "internal_channel_invite",
+            "message": {"author_user_id": "U0000ALICE", "channel": "C000000GEN", "is_broadcast": False, "ts": invite_ts},
+        },
+        "is_archived": False,
+        "is_bot": False,
+    }
+    # Only the fields every item carries.
+    reminder = {"is_unread": True, "feed_ts": ts(100), "key": "saved_reminder-1", "item": {"type": "saved_reminder"}}
+    read_invite = {**invite, "is_unread": False, "key": f"internal_channel_invite-C000000GEN-{ts(9000)}", "feed_ts": ts(9000)}
+    reaction = {
+        "is_unread": True,
+        "feed_ts": ts(50),
+        "key": "message_reaction-1",
+        "item": {"type": "message_reaction", "message": {"channel": "C000000GEN", "ts": invite_ts}},
+    }
+    fake.activity = [reaction, reminder, invite, read_invite]
+
+    notifications, _, state, ledger_state = collect(fake)
+
+    # Reactions never notify in Slack, so they stay out.
+    assert [(notification.label, notification.url) for notification in notifications] == [
+        ("Slack: added you to a channel", f"https://example.slack.com/archives/C000000GEN/p{invite_ts.replace('.', '')}"),
+        ("Slack: reminder due", "https://example.slack.com/"),
+    ]
+    assert notifications[1].message.kind == "saved_reminder"
+    assert state["activity"] == {invite["key"]: invite_ts, "saved_reminder-1": ts(100)}
+
+    again, _, state, ledger_state = collect(fake, state, ledger_state)
+    assert again == []
+
+    # A changed item notifies again; read items drop out of the state.
+    fake.activity = [{**reminder, "feed_ts": ts(10)}]
+    changed, _, state, _ = collect(fake, state, ledger_state)
+    assert [notification.label for notification in changed] == ["Slack: reminder due"]
+    assert state["activity"] == {"saved_reminder-1": ts(10)}
+
+
 def test_ledger_records_both_sides_of_recent_human_dms() -> None:
     fake = FakeSlack()
     fake.add_conversation(
