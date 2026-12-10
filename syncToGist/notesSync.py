@@ -1,4 +1,5 @@
 import fcntl
+import json
 import os
 import re
 import traceback
@@ -15,6 +16,10 @@ SHARE_TOKEN_PATTERN = re.compile(r"(?<![\w-])#share(?![\w-])")
 BLOCK_TOKEN_PATTERN = re.compile(r"(?<![\w-])#block(?![\w-])")
 # Hidden folders hold tooling, and assistant chat exports are private even when linked.
 EXCLUDED_SUBFOLDERS = {"chatgpt-conversations"}
+GIST_URL_PREFIX = "https://gist.github.com/"
+# Maps each synced note's path to its Gist ID. Generators rewrite notes from scratch and
+# delete and recreate them, dropping the frontmatter link, so the link can't be the only record.
+NOTE_GISTS_PATH = Path(__file__).resolve().parent / "data/note-gists.json"
 
 
 @contextmanager
@@ -193,7 +198,29 @@ def getAllNotesLinkedFromIndexNotes(indexNotes, directory):
     return file_info_dict
 
 
-def delete_blocked_note_gists(directory):
+def gist_id_from_url(gist_url):
+    return gist_url.rstrip("/").rsplit("/", 1)[-1]
+
+
+def load_note_gists(record_path):
+    if not record_path.exists():
+        return {}
+    return json.loads(record_path.read_text(encoding="utf-8"))
+
+
+def save_note_gists(record_path, note_gists):
+    record_path.parent.mkdir(parents=True, exist_ok=True)
+    temporary_path = record_path.with_name(record_path.name + ".tmp")
+    temporary_path.write_text(
+        json.dumps(note_gists, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+    # Anyone holding a secret Gist's ID can read it.
+    temporary_path.chmod(0o600)
+    temporary_path.replace(record_path)
+
+
+def delete_blocked_note_gists(directory, note_gists):
+    remaining_note_gists = dict(note_gists)
     for file_path in _iter_markdown_paths(directory):
         with open(file_path, "r", encoding="utf-8", errors="ignore") as file:
             raw_content = file.read()
@@ -201,9 +228,16 @@ def delete_blocked_note_gists(directory):
             continue
 
         post = frontmatter.loads(raw_content)
-        gist_url = post.metadata.get("gist_url")
-        if gist_url:
-            delete_gist(gist_url)
+        gist_ids = set()
+        recorded_gist_id = remaining_note_gists.pop(
+            os.path.relpath(file_path, directory), None
+        )
+        if recorded_gist_id:
+            gist_ids.add(recorded_gist_id)
+        if post.metadata.get("gist_url"):
+            gist_ids.add(gist_id_from_url(post.metadata["gist_url"]))
+        for gist_id in sorted(gist_ids):
+            delete_gist(GIST_URL_PREFIX + gist_id)
 
         metadata_changed = "gist_url" in post.metadata or "live" in post.metadata
         post.metadata.pop("gist_url", None)
@@ -212,6 +246,41 @@ def delete_blocked_note_gists(directory):
             frontmatter.dump(post, file_path)
         elif not post.metadata and (metadata_changed or raw_content.startswith("---")):
             Path(file_path).write_text(post.content, encoding="utf-8")
+    return remaining_note_gists
+
+
+def restore_recorded_gist_links(gist_notes, note_gists):
+    # A note rewritten or recreated without its frontmatter keeps its Gist.
+    linked_gist_ids = {
+        gist_id_from_url(file_info["gist_link"])
+        for file_info in gist_notes.values()
+        if file_info["gist_link"]
+    }
+    for file_name, file_info in gist_notes.items():
+        recorded_gist_id = note_gists.get(file_name)
+        if (
+            file_info["gist_link"]
+            or not recorded_gist_id
+            or recorded_gist_id in linked_gist_ids
+        ):
+            continue
+        file_info["gist_link"] = GIST_URL_PREFIX + recorded_gist_id
+        addGistLinkToFrontmatter(file_info["file_path"], recorded_gist_id)
+
+
+def recorded_note_gists(note_gists, gist_notes):
+    current_note_gists = {
+        file_name: gist_id_from_url(file_info["gist_link"])
+        for file_name, file_info in gist_notes.items()
+        if file_info["gist_link"]
+    }
+    current_gist_ids = set(current_note_gists.values())
+    # A renamed note carries its Gist link, so its old path must stop claiming that Gist.
+    return {
+        file_name: gist_id
+        for file_name, gist_id in note_gists.items()
+        if gist_id not in current_gist_ids
+    } | current_note_gists
 
 
 def setLiveFlag(allGistNotes, directory):
@@ -236,11 +305,12 @@ def setLiveFlag(allGistNotes, directory):
                 frontmatter.dump(post, file_path)
 
 
-def process_markdown_files(directory):
-    delete_blocked_note_gists(directory)
+def process_markdown_files(directory, note_gists_path):
+    note_gists = delete_blocked_note_gists(directory, load_note_gists(note_gists_path))
     indexNotes = getAllIndexNotes(directory)
     notesLinkedFromIndexNotes = getAllNotesLinkedFromIndexNotes(indexNotes, directory)
     allGistNotes = indexNotes | notesLinkedFromIndexNotes
+    restore_recorded_gist_links(allGistNotes, note_gists)
     for fileName in allGistNotes:
         try:
             allGistNotes = process_single_file(fileName, allGistNotes)
@@ -250,6 +320,7 @@ def process_markdown_files(directory):
             )
             traceback.print_exc()
 
+    save_note_gists(note_gists_path, recorded_note_gists(note_gists, allGistNotes))
     setLiveFlag(allGistNotes, directory)
 
 
@@ -279,7 +350,7 @@ def wikilinksToGistLinks(md_string, allFileNames):
 
 
 def addGistLinkToFrontmatter(path, gistId):
-    gistLink = "https://gist.github.com/" + gistId
+    gistLink = GIST_URL_PREFIX + gistId
     with open(path, "r") as f:
         content = f.read()
     fileObj = frontmatter.loads(content)
@@ -312,7 +383,7 @@ def process_single_file(fileName, gistFiles):
         "/"
     )[-1]
     if file_info["gist_link"] is None:
-        file_info["gist_link"] = "https://gist.github.com/" + new_gist_id
+        file_info["gist_link"] = GIST_URL_PREFIX + new_gist_id
         addGistLinkToFrontmatter(file_info["file_path"], new_gist_id)
     return gistFiles
 
@@ -325,7 +396,7 @@ def main():
             print("Skipping Gist sync: the notes repository is currently locked.")
             return
         create_backlinks(directory_to_scan)
-        process_markdown_files(directory_to_scan)
+        process_markdown_files(directory_to_scan, NOTE_GISTS_PATH)
 
 
 if __name__ == "__main__":

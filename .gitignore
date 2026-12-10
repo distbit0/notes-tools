@@ -38,4 +38,5 @@ pull_memos/audio_hashes.json
 pull_memos/logs/
 pull_memos/config.json
 syncToGist/config.json
+syncToGist/data/
 zk_indexer/config.json

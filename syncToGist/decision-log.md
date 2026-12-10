@@ -8,3 +8,9 @@
 - Screen raw body markers before parsing frontmatter so malformed unshared notes cannot block the run. Selected or linked notes still require valid metadata and fail visibly when malformed.
 - Resolve readable wikilinks against slugged filenames rather than requiring link text to match the on-disk stem exactly.
 - Skip a Gist sync when another process holds the notes repository lock. The next scheduled run catches up without accumulating blocked sync processes behind long-running writers.
+
+## A note's Gist is recorded outside the note
+
+- Generated notes lose the sync's frontmatter: the spending report is rewritten from scratch every hour, and message notes are deleted when nothing links them and recreated on the next message. Trusting only `gist_url` made each rewrite create another secret Gist; by Dec 2026 this had left over 700 "spending report" Gists.
+- The sync keeps a note-path → Gist ID record in the ignored `data/note-gists.json` and restores the link from it when a synced note has none. A `gist_url` in frontmatter still wins and updates the record, so renamed notes keep their Gist, and their old path stops claiming it.
+- A Gist deleted on GitHub but still named in the record or frontmatter fails silently (`writeGist` ignores update errors), so cleanup must keep every Gist the record or any note names.
