@@ -402,8 +402,11 @@ class SlackWorkspace:
 
     def activity_alert(self, item: dict[str, Any]) -> ActivityAlert:
         """Reads only what every Activity item carries, plus the message
-        reference that message-based items carry."""
+        reference that message-based items and reminders on messages carry."""
         message = item["item"].get("message") or {}
+        reminder = item["item"].get("saved_reminder_payload") or {}
+        if reminder.get("item_type") == "message":
+            message = {"channel": reminder.get("item_id"), "ts": reminder.get("message_timestamp")}
         url = None
         if message.get("channel") and message.get("ts"):
             url = message_url(self.domain, message["channel"], valid_ts(message["ts"]), message.get("thread_ts"))

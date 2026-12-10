@@ -377,8 +377,26 @@ def test_other_badged_activity_items_are_notified_once_per_change() -> None:
         "is_archived": False,
         "is_bot": False,
     }
+    # As activity.feed returns a due Later reminder on a message.
+    reminder = {
+        "is_unread": True,
+        "feed_ts": ts(100),
+        "key": f"saved_reminder.C000000GEN.100.{NOW_SECONDS - 100}",
+        "item": {
+            "type": "saved_reminder",
+            "saved_reminder_payload": {
+                "item_id": "C000000GEN",
+                "item_type": "message",
+                "date_due": NOW_SECONDS - 100,
+                "item_id_2": ts(5000),
+                "item_id_3": "",
+                "message_timestamp": ts(5000),
+            },
+        },
+        "is_archived": False,
+    }
     # Only the fields every item carries.
-    reminder = {"is_unread": True, "feed_ts": ts(100), "key": "saved_reminder-1", "item": {"type": "saved_reminder"}}
+    alert = {"is_unread": True, "feed_ts": ts(80), "key": "generic_system_alert-1", "item": {"type": "generic_system_alert"}}
     read_invite = {**invite, "is_unread": False, "key": f"internal_channel_invite-C000000GEN-{ts(9000)}", "feed_ts": ts(9000)}
     reaction = {
         "is_unread": True,
@@ -386,17 +404,18 @@ def test_other_badged_activity_items_are_notified_once_per_change() -> None:
         "key": "message_reaction-1",
         "item": {"type": "message_reaction", "message": {"channel": "C000000GEN", "ts": invite_ts}},
     }
-    fake.activity = [reaction, reminder, invite, read_invite]
+    fake.activity = [reaction, alert, reminder, invite, read_invite]
 
     notifications, _, state, ledger_state = collect(fake)
 
     # Reactions never notify in Slack, so they stay out.
     assert [(notification.label, notification.url) for notification in notifications] == [
         ("Slack: added you to a channel", f"https://example.slack.com/archives/C000000GEN/p{invite_ts.replace('.', '')}"),
-        ("Slack: reminder due", "https://example.slack.com/"),
+        ("Slack: reminder due", f"https://example.slack.com/archives/C000000GEN/p{ts(5000).replace('.', '')}"),
+        ("Slack: system alert", "https://example.slack.com/"),
     ]
     assert notifications[1].message.kind == "saved_reminder"
-    assert state["activity"] == {invite["key"]: invite_ts, "saved_reminder-1": ts(100)}
+    assert state["activity"] == {invite["key"]: invite_ts, reminder["key"]: ts(100), alert["key"]: ts(80)}
 
     again, _, state, ledger_state = collect(fake, state, ledger_state)
     assert again == []
@@ -405,7 +424,7 @@ def test_other_badged_activity_items_are_notified_once_per_change() -> None:
     fake.activity = [{**reminder, "feed_ts": ts(10)}]
     changed, _, state, _ = collect(fake, state, ledger_state)
     assert [notification.label for notification in changed] == ["Slack: reminder due"]
-    assert state["activity"] == {"saved_reminder-1": ts(10)}
+    assert state["activity"] == {reminder["key"]: ts(10)}
 
 
 def test_ledger_records_both_sides_of_recent_human_dms() -> None:
