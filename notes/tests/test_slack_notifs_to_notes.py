@@ -67,11 +67,6 @@ class FakeSlack:
             return {"ok": True, "url": f"https://{DOMAIN}.slack.com/", "user_id": SELF_ID}
         if method == "client.counts":
             return {"ok": True, "ims": self.ims, "mpims": self.mpims}
-        if method == "conversations.list":
-            return {
-                "ok": True,
-                "channels": [{"id": channel_id, "user": user} for channel_id, user in self.im_partners.items()],
-            }
         if method == "users.prefs.get":
             return {
                 "ok": True,
@@ -80,7 +75,12 @@ class FakeSlack:
         if method == "users.info":
             return {"ok": True, "user": {"id": params["user"], **self.users[params["user"]]}}
         if method == "conversations.info":
-            return {"ok": True, "channel": {"id": params["channel"], "name": self.channels[params["channel"]]}}
+            channel_id = params["channel"]
+            if channel_id in self.im_partners:
+                return {"ok": True, "channel": {"id": channel_id, "is_im": True, "user": self.im_partners[channel_id]}}
+            if channel_id in self.members:
+                return {"ok": True, "channel": {"id": channel_id, "is_mpim": True, "name": f"mpdm-{channel_id}"}}
+            return {"ok": True, "channel": {"id": channel_id, "is_channel": True, "name": self.channels[channel_id]}}
         if method == "conversations.members":
             return {"ok": True, "members": self.members[params["channel"]]}
         if method == "conversations.history":
@@ -121,15 +121,37 @@ def message(user: str, at: str, text: str, **extra: Any) -> dict[str, Any]:
     return {"type": "message", "user": user, "ts": at, "text": text, **extra}
 
 
-def mention_item(channel: str, at: str, *, thread_ts: str | None = None, unread: bool = True) -> dict[str, Any]:
+def mention_item(
+    channel: str, at: str, *, thread_ts: str | None = None, unread: bool = True, kind: str = "at_user"
+) -> dict[str, Any]:
     inner_message = {"channel": channel, "ts": at, "author_user_id": "U0000ALICE"}
     if thread_ts is not None:
         inner_message["thread_ts"] = thread_ts
-    return {"is_unread": unread, "feed_ts": at, "item": {"type": "at_user", "message": inner_message}}
+    return {"is_unread": unread, "feed_ts": at, "item": {"type": kind, "message": inner_message}}
+
+
+def thread_item(channel: str, thread_ts: str, replies: list[dict[str, Any]], *, unread_from: str | None) -> dict[str, Any]:
+    """A thread_v2 bundle as activity.feed returns it for a followed thread."""
+    entry = {
+        "channel_id": channel,
+        "latest_ts": replies[-1]["ts"],
+        "thread_ts": thread_ts,
+        "unread_msg_count": sum(Decimal(reply["ts"]) >= Decimal(unread_from) for reply in replies) if unread_from else 0,
+    }
+    if unread_from is not None:
+        entry["min_unread_ts"] = unread_from
+    return {
+        "is_unread": unread_from is not None,
+        "feed_ts": replies[-1]["ts"],
+        "key": f"thread_v2-{channel}-{thread_ts}",
+        "item": {"type": "thread_v2", "bundle_info": {"payload": {"thread_entry": entry}}},
+        "is_archived": False,
+        "is_bot": False,
+    }
 
 
 def collect(fake: FakeSlack, state=None, ledger_state=None):
-    state = state if state is not None else {"dm": {}, "mention": {}}
+    state = state if state is not None else {kind: {} for kind in slack.STATE_KINDS}
     ledger_state = ledger_state if ledger_state is not None else {}
     workspace = slack.SlackWorkspace(fake, DOMAIN)
     notifications, records = slack.collect(workspace, state, ledger_state, NOW)
@@ -253,24 +275,91 @@ def test_unread_mentions_include_thread_parent_and_skip_direct_and_read_ones() -
     reply = message("U0000ALICE", ts(400), "<@U00000SELF> thoughts?", thread_ts=parent["ts"])
     fake.threads[("C000000GEN", parent["ts"])] = [parent, reply]
     fake.history["C000000GEN"] = [message("U0000ALICE", ts(3000), "<@U00000SELF> old")]
+    # A mention in a public channel the user has not joined.
+    fake.channels["C0000OTHER"] = "random"
+    fake.history["C0000OTHER"] = [message("U00000BOB0", ts(300), "<@U00000SELF> can you join?")]
     fake.activity = [
         mention_item("C000000GEN", reply["ts"], thread_ts=parent["ts"]),
+        mention_item("C0000OTHER", ts(300), kind="unjoined_channel_mention"),
         mention_item("C000000GEN", ts(3000), unread=False),
         mention_item("D0000ALICE", ts(200)),
     ]
 
     notifications, _, state, ledger_state = collect(fake)
 
-    assert [notification.label for notification in notifications] == ["general | Alice: @@Me thoughts?"]
+    assert [notification.label for notification in notifications] == [
+        "general | Alice: @@Me thoughts?",
+        "random | Bob B: @@Me can you join?",
+    ]
     entry = notifications[0].message
     assert (entry.kind, entry.conversation_id, entry.conversation_name) == ("mention", "C000000GEN", "general")
     assert entry.reply.sender_name == "Bob B"
     assert entry.reply.raw_text == "proposal draft"
     assert "thread_ts=" in entry.url
-    assert state["mention"] == {"C000000GEN": reply["ts"]}
+    assert state["mention"] == {"C000000GEN": reply["ts"], "C0000OTHER": ts(300)}
 
     again, _, _, _ = collect(fake, state, ledger_state)
     assert again == []
+
+
+def test_followed_thread_replies_from_people_are_notified_once() -> None:
+    fake = FakeSlack()
+    parent = message(SELF_ID, ts(9000), "draft of the spec")
+    replies = [
+        message("U0000ALICE", ts(900), "read earlier", thread_ts=parent["ts"]),
+        message("U0000ALICE", ts(400), "any update?", thread_ts=parent["ts"]),
+        message(SELF_ID, ts(300), "on it", thread_ts=parent["ts"]),
+        message("U000000BOT", ts(250), "deployed", thread_ts=parent["ts"], bot_id="B0000000CI"),
+        message("U00000BOB0", ts(200), "<@U00000SELF> please check", thread_ts=parent["ts"]),
+    ]
+    fake.threads[("C000000GEN", parent["ts"])] = [parent, *replies]
+    fake.activity = [
+        thread_item("C000000GEN", parent["ts"], replies, unread_from=ts(400)),
+        mention_item("C000000GEN", ts(200), thread_ts=parent["ts"]),
+    ]
+
+    notifications, _, state, ledger_state = collect(fake)
+
+    # The reply that mentions the user arrives once, as a mention.
+    assert [(notification.message.kind, notification.label) for notification in notifications] == [
+        ("thread reply", "general | Alice: any update?"),
+        ("mention", "general | Bob B: @@Me please check"),
+    ]
+    entry = notifications[0].message
+    assert (entry.reply.sender_name, entry.reply.raw_text) == ("Me", "draft of the spec")
+    assert entry.url.endswith(f"?thread_ts={parent['ts']}&cid=C000000GEN")
+    thread_key = f"C000000GEN/{parent['ts']}"
+    assert state["thread"] == {thread_key: ts(200)}
+
+    # Still unread in Slack, but already notified.
+    again, _, state, ledger_state = collect(fake, state, ledger_state)
+    assert again == []
+
+    # Once the user reads the thread, its cursor is dropped.
+    fake.activity = [thread_item("C000000GEN", parent["ts"], replies, unread_from=None)]
+    _, _, state, _ = collect(fake, state, ledger_state)
+    assert state["thread"] == {}
+
+
+def test_dm_thread_replies_are_labelled_like_dms_and_not_doubled() -> None:
+    fake = FakeSlack()
+    parent = message("U0000ALICE", ts(5000), "draft attached")
+    reply = message("U0000ALICE", ts(300), "first comment", thread_ts=parent["ts"])
+    broadcast = message("U0000ALICE", ts(100), "also sent to the DM", thread_ts=parent["ts"], subtype="thread_broadcast")
+    # Conversation history holds a thread reply only if it was also sent to the conversation.
+    fake.add_conversation("D0000ALICE", [parent, broadcast], last_read=parent["ts"], partner="U0000ALICE")
+    fake.threads[("D0000ALICE", parent["ts"])] = [parent, reply, broadcast]
+    fake.activity = [thread_item("D0000ALICE", parent["ts"], [reply, broadcast], unread_from=reply["ts"])]
+
+    notifications, _, _, _ = collect(fake)
+
+    assert [
+        (notification.message.kind, notification.message.conversation_name, notification.label)
+        for notification in notifications
+    ] == [
+        ("thread reply", "Alice", "Alice: first comment"),
+        ("dm", "Alice", "Alice: also sent to the DM"),
+    ]
 
 
 def test_ledger_records_both_sides_of_recent_human_dms() -> None:

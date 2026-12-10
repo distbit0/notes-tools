@@ -1,4 +1,5 @@
-"""Saves unread Slack DMs and mentions from one workspace as notes and desktop notifications.
+"""Saves unread Slack DMs, mentions and followed-thread replies from one
+workspace as notes and desktop notifications.
 
 Reads as the Slack web client, with the session token that the user's Slack
 sign-in in Brave yields on every run, and never changes Slack read state. Also
@@ -49,6 +50,8 @@ SLACK_WORKSPACE_DOMAIN_ENV = "SLACK_WORKSPACE_DOMAIN"
 NOTES_FILE = Path.home() / "notes/inbox-index.md"
 LOG_PATH = Path(__file__).with_name("slack-notifs.log")
 STATE_PATH = Path.home() / ".local/state/slack-notifs-state.json"
+# Per-conversation (dm, mention) or per-thread (thread) cursors of notified messages.
+STATE_KINDS = ("dm", "mention", "thread")
 # Newest message ts recorded per one-to-one DM in the ledger.
 DM_LEDGER_STATE_PATH = Path.home() / ".local/state/slack-dm-ledger-state.json"
 # A DM with no ledger entry yet is recorded from this far back.
@@ -57,16 +60,21 @@ DM_LEDGER_INITIAL_LOOKBACK = timedelta(days=7)
 # last search ran, and the messages it recorded that the next one may see again.
 OWN_MESSAGES_STATE_PATH = Path.home() / ".local/state/slack-own-messages-ledger-state.json"
 OWN_MESSAGES_SEARCH_OVERLAP = timedelta(days=1)
-# The activity feed keeps read items too; unread mentions older than this are
-# not looked for.
-MENTION_LOOKBACK = timedelta(days=30)
+# The activity feed keeps read items too; unread mentions and thread replies
+# older than this are not looked for.
+ACTIVITY_LOOKBACK = timedelta(days=30)
 
 # Signed-in workspace pages embed the web client's token. This one does nothing
 # else, unlike /ssb/redirect, which also mints a desktop-app magic-login link
 # on every load.
 TOKEN_PAGE_PATH = "/customize/emoji"
 API_TOKEN_RE = re.compile(r'"api_token":"(xoxc-[0-9A-Za-z-]+)"')
-MENTION_ACTIVITY_TYPES = ("at_user", "at_user_group")
+# Mentions of the user, of a user group they belong to, and of the user in a
+# public channel they have not joined. All three carry item.message.
+MENTION_ACTIVITY_TYPES = ("at_user", "at_user_group", "unjoined_channel_mention")
+# Replies in threads the user follows (started, replied in or was mentioned in),
+# one bundle per thread.
+THREAD_ACTIVITY_TYPE = "thread_v2"
 # Plain messages, shared files, thread replies also sent to the channel, and /me.
 MESSAGE_SUBTYPES = frozenset({None, "file_share", "thread_broadcast", "me_message"})
 SLACKBOT_USER_ID = "USLACKBOT"
@@ -92,10 +100,24 @@ class ConversationCount:
 
 
 @dataclass(frozen=True)
+class Conversation:
+    name: str
+    # Set only for one-to-one DMs.
+    partner_id: str | None
+
+
+@dataclass(frozen=True)
 class MentionRef:
     channel_id: str
     ts: str
     thread_ts: str | None
+
+
+@dataclass(frozen=True)
+class UnreadThread:
+    channel_id: str
+    thread_ts: str
+    min_unread_ts: str
 
 
 @dataclass(frozen=True)
@@ -223,7 +245,7 @@ class SlackWorkspace:
         self.domain = domain
         self._self_user_id: str | None = None
         self._users: dict[str, SlackUser] = {}
-        self._channel_names: dict[str, str] = {}
+        self._conversations: dict[str, Conversation] = {}
 
     def self_user_id(self) -> str:
         if self._self_user_id is None:
@@ -254,22 +276,6 @@ class SlackWorkspace:
                 )
         return counts
 
-    def im_partners(self) -> dict[str, str]:
-        partners: dict[str, str] = {}
-        cursor = ""
-        while True:
-            params = {"types": "im", "limit": "200"}
-            if cursor:
-                params["cursor"] = cursor
-            payload = self._call("conversations.list", params)
-            for channel in payload["channels"]:
-                partners[channel["id"]] = require_string(
-                    channel.get("user"), field_name=f"DM partner of {channel['id']}"
-                )
-            cursor = next_cursor(payload)
-            if not cursor:
-                return partners
-
     def muted_channel_ids(self) -> set[str]:
         prefs = self._call("users.prefs.get", {})["prefs"]
         raw_notification_prefs = prefs.get("all_notifications_prefs")
@@ -285,22 +291,43 @@ class SlackWorkspace:
         muted.update(channel_id for channel_id in legacy_muted.split(",") if channel_id)
         return muted
 
-    def history_after(self, channel_id: str, oldest: str) -> list[dict[str, Any]]:
+    def _all_messages(self, method: str, params: dict[str, str]) -> list[dict[str, Any]]:
         messages: list[dict[str, Any]] = []
         cursor = ""
         while True:
-            params = {"channel": channel_id, "limit": "200"}
-            # A never-opened DM's last_read is 0000000000.000000, which
-            # conversations.history rejects as invalid_ts_oldest.
-            if ts_value(oldest) > 0:
-                params["oldest"] = oldest
+            page_params = {**params, "limit": "200"}
             if cursor:
-                params["cursor"] = cursor
-            payload = self._call("conversations.history", params)
+                page_params["cursor"] = cursor
+            payload = self._call(method, page_params)
             messages.extend(payload["messages"])
             cursor = next_cursor(payload)
             if not payload.get("has_more") or not cursor:
                 return sorted(messages, key=lambda message: ts_value(message["ts"]))
+
+    def history_after(self, channel_id: str, oldest: str) -> list[dict[str, Any]]:
+        params = {"channel": channel_id}
+        # A never-opened DM's last_read is 0000000000.000000, which
+        # conversations.history rejects as invalid_ts_oldest.
+        if ts_value(oldest) > 0:
+            params["oldest"] = oldest
+        return self._all_messages("conversations.history", params)
+
+    def unread_thread_messages(
+        self, thread: UnreadThread
+    ) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+        """The thread's parent, which Slack returns whatever the window, and
+        its unread replies."""
+        messages = self._all_messages(
+            "conversations.replies",
+            {
+                "channel": thread.channel_id,
+                "ts": thread.thread_ts,
+                "oldest": thread.min_unread_ts,
+                "inclusive": "true",
+            },
+        )
+        parent = next((message for message in messages if message["ts"] == thread.thread_ts), None)
+        return parent, [message for message in messages if message["ts"] != thread.thread_ts]
 
     def message_with_parent(
         self, mention: MentionRef
@@ -334,12 +361,13 @@ class SlackWorkspace:
             parent = by_ts.get(mention.thread_ts)
         return by_ts.get(mention.ts), parent
 
-    def unread_mentions(self, since_ts: str) -> list[MentionRef]:
+    def unread_activity(self, since_ts: str) -> tuple[list[MentionRef], list[UnreadThread]]:
         mentions: list[MentionRef] = []
+        threads: list[UnreadThread] = []
         cursor = ""
         while True:
             params = {
-                "types": ",".join(MENTION_ACTIVITY_TYPES),
+                "types": ",".join((*MENTION_ACTIVITY_TYPES, THREAD_ACTIVITY_TYPE)),
                 "mode": "chrono_reads_and_unreads",
                 "limit": "50",
             }
@@ -349,19 +377,29 @@ class SlackWorkspace:
             items = payload["items"]
             for item in items:
                 inner = item["item"]
-                if item.get("is_unread") is not True or inner["type"] not in MENTION_ACTIVITY_TYPES:
+                if item.get("is_unread") is not True:
                     continue
-                message = inner["message"]
-                mentions.append(
-                    MentionRef(
-                        channel_id=require_string(message.get("channel"), field_name="mention channel"),
-                        ts=valid_ts(message.get("ts")),
-                        thread_ts=message.get("thread_ts"),
+                if inner["type"] in MENTION_ACTIVITY_TYPES:
+                    message = inner["message"]
+                    mentions.append(
+                        MentionRef(
+                            channel_id=require_string(message.get("channel"), field_name="mention channel"),
+                            ts=valid_ts(message.get("ts")),
+                            thread_ts=message.get("thread_ts"),
+                        )
                     )
-                )
+                elif inner["type"] == THREAD_ACTIVITY_TYPE:
+                    entry = inner["bundle_info"]["payload"]["thread_entry"]
+                    threads.append(
+                        UnreadThread(
+                            channel_id=require_string(entry.get("channel_id"), field_name="thread channel"),
+                            thread_ts=valid_ts(entry.get("thread_ts")),
+                            min_unread_ts=valid_ts(entry.get("min_unread_ts")),
+                        )
+                    )
             cursor = next_cursor(payload)
             if not cursor or not items or ts_value(items[-1]["feed_ts"]) < ts_value(since_ts):
-                return sorted(mentions, key=lambda mention: ts_value(mention.ts))
+                return sorted(mentions, key=lambda mention: ts_value(mention.ts)), threads
 
     def user(self, user_id: str) -> SlackUser:
         if user_id not in self._users:
@@ -388,13 +426,28 @@ class SlackWorkspace:
             )
         return self._users[user_id]
 
-    def channel_name(self, channel_id: str) -> str:
-        if channel_id not in self._channel_names:
+    def conversation(self, channel_id: str) -> Conversation:
+        """Names a DM after its partner, a group DM after its other members,
+        and a channel after itself."""
+        if channel_id not in self._conversations:
             payload = self._call("conversations.info", {"channel": channel_id})["channel"]
-            self._channel_names[channel_id] = require_string(
-                payload.get("name"), field_name=f"name of {channel_id}"
-            )
-        return self._channel_names[channel_id]
+            if payload.get("is_im") is True:
+                partner_id = require_string(payload.get("user"), field_name=f"DM partner of {channel_id}")
+                conversation = Conversation(self.user(partner_id).name, partner_id)
+            elif payload.get("is_mpim") is True:
+                self_user_id = self.self_user_id()
+                names = sorted(
+                    self.user(member_id).name
+                    for member_id in self.member_ids(channel_id)
+                    if member_id != self_user_id
+                )
+                conversation = Conversation(", ".join(names), None)
+            else:
+                conversation = Conversation(
+                    require_string(payload.get("name"), field_name=f"name of {channel_id}"), None
+                )
+            self._conversations[channel_id] = conversation
+        return self._conversations[channel_id]
 
     def own_messages_since(self, since_ts: str) -> list[dict[str, Any]]:
         """The user's own messages anywhere in the workspace, thread replies
@@ -455,7 +508,7 @@ def render_slack_text(text: str | None, workspace: SlackWorkspace) -> str | None
         if target.startswith("@"):
             return f"@{label or workspace.user(target[1:]).name}"
         if target.startswith("#"):
-            return f"#{label or workspace.channel_name(target[1:])}"
+            return f"#{label or workspace.conversation(target[1:]).name}"
         if target.startswith("!subteam^"):
             return label or "@group"
         if target.startswith("!date^"):
@@ -496,16 +549,15 @@ def is_person_message(message: dict[str, Any]) -> bool:
     return message.get("subtype") in MESSAGE_SUBTYPES
 
 
-def conversation_name(count: ConversationCount, workspace: SlackWorkspace, partner_id: str | None) -> str:
-    if partner_id is not None:
-        return workspace.user(partner_id).name
-    self_user_id = workspace.self_user_id()
-    names = sorted(
-        workspace.user(member_id).name
-        for member_id in workspace.member_ids(count.channel_id)
-        if member_id != self_user_id
+def is_human_message(message: dict[str, Any], workspace: SlackWorkspace) -> bool:
+    """A person's message, not the user's own, an app's or Slackbot's."""
+    sender_id = message.get("user")
+    return (
+        is_person_message(message)
+        and isinstance(sender_id, str)
+        and sender_id != workspace.self_user_id()
+        and not workspace.user(sender_id).is_bot
     )
-    return ", ".join(names)
 
 
 def build_notification(
@@ -565,7 +617,6 @@ def collect_direct_messages(
     ledger_since_ts: str,
 ) -> tuple[list[SlackNotification], list[dict[str, Any]]]:
     self_user_id = workspace.self_user_id()
-    partners = workspace.im_partners()
     muted = workspace.muted_channel_ids()
     notifications: list[SlackNotification] = []
     ledger_records: list[dict[str, Any]] = []
@@ -581,17 +632,12 @@ def collect_direct_messages(
         if ts_value(count.latest) <= ts_value(fetch_after):
             continue
 
-        partner_id = None
-        if count.is_im:
-            partner_id = partners.get(count.channel_id)
-            if partner_id is None:
-                raise RuntimeError(f"Slack DM {count.channel_id} is missing from conversations.list")
-            if workspace.user(partner_id).is_bot:
-                continue
-        elif count.channel_id in muted:
+        if not count.is_im and count.channel_id in muted:
+            continue
+        conversation = workspace.conversation(count.channel_id)
+        if conversation.partner_id is not None and workspace.user(conversation.partner_id).is_bot:
             continue
 
-        conversation = conversation_name(count, workspace, partner_id)
         for message in workspace.history_after(count.channel_id, fetch_after):
             ts = message["ts"]
             if ts_value(ts) > ts_value(notify_after):
@@ -604,7 +650,7 @@ def collect_direct_messages(
                     ledger_records.append(
                         dm_ledger.ledger_record(
                             conversation_id=count.channel_id,
-                            conversation_name=conversation,
+                            conversation_name=conversation.name,
                             message_id=ts,
                             timestamp_ms=ts_to_ms(ts),
                             from_me=from_me,
@@ -624,10 +670,10 @@ def collect_direct_messages(
                     workspace,
                     kind="dm" if count.is_im else "group",
                     channel_id=count.channel_id,
-                    conversation=conversation,
+                    conversation=conversation.name,
                     message=message,
                     parent=None,
-                    label_conversation=None if count.is_im else conversation,
+                    label_conversation=None if count.is_im else conversation.name,
                 )
             )
     return notifications, ledger_records
@@ -635,13 +681,14 @@ def collect_direct_messages(
 
 def collect_mentions(
     workspace: SlackWorkspace,
+    mentions: list[MentionRef],
     direct_channel_ids: set[str],
     state: dict[str, dict[str, str]],
-    since_ts: str,
 ) -> list[SlackNotification]:
     notifications: list[SlackNotification] = []
-    for mention in workspace.unread_mentions(since_ts):
-        # Direct conversations already notify every unread message.
+    for mention in mentions:
+        # Direct conversations already notify every unread message, through
+        # their history or, for thread replies, through the thread collector.
         if mention.channel_id in direct_channel_ids:
             continue
         cursor = state["mention"].get(mention.channel_id)
@@ -654,7 +701,7 @@ def collect_mentions(
                 f"Unread Slack mention {mention.ts} in {mention.channel_id} no longer exists"
             )
             continue
-        channel = workspace.channel_name(mention.channel_id)
+        channel = workspace.conversation(mention.channel_id).name
         notifications.append(
             build_notification(
                 workspace,
@@ -669,23 +716,48 @@ def collect_mentions(
     return notifications
 
 
+def collect_thread_replies(
+    workspace: SlackWorkspace,
+    threads: list[UnreadThread],
+    state: dict[str, dict[str, str]],
+) -> list[SlackNotification]:
+    """Unread replies from people in threads the user follows, in channels and
+    DMs alike. state["thread"] keeps, per unread thread, the newest reply
+    handled, so an unread reply is notified once; a thread drops out once read,
+    because its next unread reply is newer than any handled one."""
+    notifications: list[SlackNotification] = []
+    handled_through: dict[str, str] = {}
+    for thread in threads:
+        key = f"{thread.channel_id}/{thread.thread_ts}"
+        cursor = state["thread"].get(key)
+        parent, replies = workspace.unread_thread_messages(thread)
+        conversation = workspace.conversation(thread.channel_id)
+        for reply in replies:
+            ts = reply["ts"]
+            if cursor is not None and ts_value(ts) <= ts_value(cursor):
+                continue
+            if not is_human_message(reply, workspace):
+                continue
+            notifications.append(
+                build_notification(
+                    workspace,
+                    kind="thread reply",
+                    channel_id=thread.channel_id,
+                    conversation=conversation.name,
+                    message=reply,
+                    parent=parent,
+                    label_conversation=None if conversation.partner_id is not None else conversation.name,
+                )
+            )
+        if cursor is not None or replies:
+            handled_through[key] = latest_ts(cursor, *(reply["ts"] for reply in replies))
+    state["thread"] = handled_through
+    return notifications
+
+
 def thread_ts_from_permalink(permalink: str) -> str | None:
     thread_ts = parse_qs(urlparse(permalink).query).get("thread_ts")
     return valid_ts(thread_ts[0]) if thread_ts else None
-
-
-def group_conversation_name(workspace: SlackWorkspace, channel: dict[str, Any]) -> str:
-    channel_id = require_string(channel.get("id"), field_name="search match channel")
-    if channel.get("is_mpim") is True:
-        self_user_id = workspace.self_user_id()
-        return ", ".join(
-            sorted(
-                workspace.user(member_id).name
-                for member_id in workspace.member_ids(channel_id)
-                if member_id != self_user_id
-            )
-        )
-    return workspace.channel_name(channel_id)
 
 
 def collect_own_group_messages(
@@ -719,7 +791,7 @@ def collect_own_group_messages(
             dm_ledger.ledger_record(
                 conversation_type="group",
                 conversation_id=channel_id,
-                conversation_name=group_conversation_name(workspace, channel),
+                conversation_name=workspace.conversation(channel_id).name,
                 message_id=ts,
                 timestamp_ms=ts_to_ms(ts),
                 from_me=True,
@@ -752,14 +824,21 @@ def collect(
         ledger_state,
         ms_to_ts(int((now - DM_LEDGER_INITIAL_LOOKBACK).timestamp() * 1000)),
     )
-    mention_notifications = collect_mentions(
-        workspace,
-        {count.channel_id for count in counts},
-        state,
-        ms_to_ts(int((now - MENTION_LOOKBACK).timestamp() * 1000)),
+    mentions, threads = workspace.unread_activity(
+        ms_to_ts(int((now - ACTIVITY_LOOKBACK).timestamp() * 1000))
     )
+    mention_notifications = collect_mentions(
+        workspace, mentions, {count.channel_id for count in counts}, state
+    )
+    thread_notifications = collect_thread_replies(workspace, threads, state)
+    # A mention in a thread reply, or a DM thread reply also sent to the
+    # conversation, reaches more than one collector; the first one keeps it.
+    unique_notifications: dict[tuple[str, str], SlackNotification] = {}
+    for notification in dm_notifications + mention_notifications + thread_notifications:
+        message_key = (notification.message.conversation_id, notification.message.message_id)
+        unique_notifications.setdefault(message_key, notification)
     notifications = sorted(
-        dm_notifications + mention_notifications,
+        unique_notifications.values(),
         key=lambda notification: ts_value(notification.message.message_id),
     )
     return notifications, ledger_records
@@ -777,13 +856,13 @@ def load_ts_map(path: Path, value: Any, *, label: str) -> dict[str, str]:
 
 def load_state(path: Path) -> dict[str, dict[str, str]]:
     if not path.exists():
-        return {"dm": {}, "mention": {}}
+        return {kind: {} for kind in STATE_KINDS}
     payload = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(payload, dict):
         raise RuntimeError(f"State file must contain an object: {path}")
     return {
         kind: load_ts_map(path, payload.get(kind, {}), label=f"{kind} state")
-        for kind in ("dm", "mention")
+        for kind in STATE_KINDS
     }
 
 
@@ -842,7 +921,7 @@ def run() -> int:
             [notification.message for notification in notifications],
         )
     else:
-        logger.info("No new Slack DMs or mentions")
+        logger.info("No new Slack DMs, mentions or thread replies")
         deleted_message_notes = delete_unlinked_message_notes(NOTES_FILE.parent)
         if deleted_message_notes:
             logger.info(f"Deleted {len(deleted_message_notes)} unlinked message notes")
