@@ -1,5 +1,11 @@
 # Decision Log
 
+## qmd indexes the vault for agents' search by meaning
+
+- On 10 Dec 2026 the user had agents search the vault with qmd (https://github.com/tobi/qmd), already installed through bun, whose index had gone untouched for 224 days. `qmd_index/systemd/` refreshes it hourly. qmd skips every path with a dot-prefixed part, so `.claude/` (thousands of worktree copies) and `.agents/` stay out without an ignore rule.
+- qmd stays at 2.1.0: `bun install -g @tobilu/qmd@2.9.0` fails because `better-sqlite3`'s install script needs `node-gyp`, which isn't installed. 2.1.0 has every command the vault uses.
+- In 2.1.0, `qmd vsearch` and a plain `qmd query` first rewrite the query with a 1.7 GB local model, and `query` then reranks with a 0.6 B one; on 10 Dec the first `vsearch` sat for minutes downloading the rewrite model. A typed query with `--no-rerank` (`qmd query $'lex: …\nvec: …' --no-rerank`) skips both and loads only the 300 MB embedding model, answering in about 4 s, so the vault's `AGENTS.md` makes that the default.
+
 ## Inoreader blog import finds feeds with Inoreader's search; web feeds are a last resort
 
 - Date: 2026-12-10

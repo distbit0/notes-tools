@@ -45,6 +45,7 @@ The tables cover runnable entry points. The remaining Python and JavaScript file
 | `prioritise_habits/src/main.py` | Prioritizes due habits from local history and delivers scheduled prompts to notes, desktop notifications, or audio. |
 | `pull_memos/pullTempNotes.py` | Imports Google Keep notes and transcribed voice captures, routing text and URLs to their configured destinations. |
 | `pull_memos/reauth_keep.py` | Refreshes the local Google Keep master token used by the importer. |
+| `qmd_index/systemd/qmd-index.timer` | Hourly refresh of the [qmd](https://github.com/tobi/qmd) keyword and vector index of the notes vault, which agents search as the vault's `AGENTS.md` describes. Hidden folders (`.claude/`, `.agents/`) are not indexed. Link both units into `~/.config/systemd/user/` and enable the timer. |
 | `syncToGist/bookmarksSync.py` | Publishes browser bookmark folders marked `SHARE` as Gists and builds a Gist index. |
 | `syncToGist/notesSync.py` | Publishes notes marked `#share` and their linked notes as interconnected Gists. |
 | `syncToGist/teleportWikilinks.py` | Replaces specially marked wikilinks with backlinks in the linked notes. |

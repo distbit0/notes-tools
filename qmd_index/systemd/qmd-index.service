@@ -1,0 +1,12 @@
+[Unit]
+Description=Refresh the qmd search index and embeddings of the notes vault
+
+[Service]
+Type=oneshot
+Environment=PATH=/home/pimania/.bun/bin:/usr/bin
+Nice=15
+IOSchedulingClass=idle
+ExecStart=/home/pimania/.bun/bin/qmd update
+ExecStart=/home/pimania/.bun/bin/qmd embed --max-docs-per-batch 32 --max-batch-mb 8
+TimeoutStartSec=3h
+ExecStopPost=/home/pimania/dev/misc/system/notify-systemd-service-failure.sh qmd-index.service "" /home/pimania/dev/notes-tools/qmd_index/systemd/qmd-index.service
