@@ -367,7 +367,7 @@ def test_collect_notifications_raises_for_non_empty_dm_without_read_state() -> N
 
 
 def test_run_stops_before_auth_while_polling_is_disabled(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     def fail_if_auth_is_loaded() -> str:
         pytest.fail("disabled Discord polling attempted to load auth")
@@ -377,8 +377,11 @@ def test_run_stops_before_auth_while_polling_is_disabled(
         "load_discord_auth_token",
         fail_if_auth_is_loaded,
     )
+    log_path = tmp_path / "discord.log"
+    monkeypatch.setattr(discord_notifs_to_notes, "LOG_PATH", log_path)
 
     assert discord_notifs_to_notes.run() == 0
+    assert "polling is disabled" in log_path.read_text(encoding="utf-8")
 
 
 @pytest.mark.skipif(
