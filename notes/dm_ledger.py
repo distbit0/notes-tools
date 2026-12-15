@@ -4,9 +4,15 @@ The message importers append one JSON object per message to
 `<LEDGER_DIR>/<source>.jsonl`, whether or not the message was read. The notes
 vault's inbox triage reads it to see whether the user has already replied to a
 notified message, and `scheduled-distill-assistant-chats` reads its DMs.
-Records are never rewritten, and a message may be appended more than once
-when an importer run is retried, so readers deduplicate by
-(source, conversation_id, message_id).
+Records are never rewritten. A message is appended again when its text is
+edited on Telegram, and may be appended again when an importer run is retried,
+so readers deduplicate by (source, conversation_id, message_id) and keep the
+last record.
+
+`edited` marks a message that had been edited when it was recorded. A Telegram
+edit keeps the message's own id and time. A Signal edit is a record with its
+own id and time. WhatsApp and Slack edits made after a message was recorded
+are not captured.
 
 `conversation_type` says what a record covers:
 
@@ -68,6 +74,15 @@ def ledger_record(
         "reply_to_message_id": reply_to_message_id,
         "edited": edited,
     }
+
+
+def read_records(source: str) -> list[dict[str, Any]]:
+    path = LEDGER_DIR / f"{source}.jsonl"
+    if not path.exists():
+        return []
+    content = path.read_bytes()
+    # A crash mid-append leaves a partial last line, which is not a record.
+    return [json.loads(line) for line in content[: content.rfind(b"\n") + 1].splitlines()]
 
 
 def append_records(source: str, records: list[dict[str, Any]]) -> None:

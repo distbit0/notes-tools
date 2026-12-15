@@ -802,13 +802,24 @@ def test_connect_telegram_fails_clearly_when_first_reply_never_arrives() -> None
     assert not still_connected
 
 
-def ledger_message(message_id: int, timestamp_s: int, *, out: bool = False, text: str = "hi", reply_to: int | None = None):
+def ledger_message(
+    message_id: int,
+    timestamp_s: int,
+    *,
+    out: bool = False,
+    text: str = "hi",
+    reply_to: int | None = None,
+    edited_s: int | None = None,
+    edit_hide: bool = False,
+):
     return SimpleNamespace(
         id=message_id,
         out=out,
         raw_text=text,
         reply_to_msg_id=reply_to,
         date=datetime.fromtimestamp(timestamp_s, tz=timezone.utc),
+        edit_date=None if edited_s is None else datetime.fromtimestamp(edited_s, tz=timezone.utc),
+        edit_hide=edit_hide,
     )
 
 
@@ -830,7 +841,13 @@ class LedgerClient:
 
 
 def ledger_dialog(entity, messages):
-    return SimpleNamespace(entity=entity, name=entity.first_name, is_user=True, message=max(messages, key=lambda m: m.id))
+    is_user = isinstance(entity, telegram_notifs_to_notes.User)
+    return SimpleNamespace(
+        entity=entity,
+        name=entity.first_name if is_user else entity.title,
+        is_user=is_user,
+        message=max(messages, key=lambda m: m.id),
+    )
 
 
 def test_dm_ledger_records_both_sides_of_new_dms_and_skips_idle_chats_and_bots() -> None:
@@ -848,7 +865,9 @@ def test_dm_ledger_records_both_sides_of_new_dms_and_skips_idle_chats_and_bots()
         444: [ledger_message(40, 100)],
     }
     client = LedgerClient(messages)
-    collector = telegram_notifs_to_notes.DmLedgerCollector(latest_message_ids={"222": 20}, since_ms=1_000_000)
+    collector = telegram_notifs_to_notes.DmLedgerCollector(
+        latest_message_ids={"222": 20}, since_ms=1_000_000, started_ms=2_000_000
+    )
 
     for entity in (alice, bob, bot, idle):
         asyncio.run(collector.collect(client, ledger_dialog(entity, messages[entity.id]), entity))
@@ -889,13 +908,11 @@ def test_group_ledger_records_only_the_users_own_messages_since_the_group_cursor
         # A DM chat whose user id equals a group id keeps its own cursor.
         latest_message_ids={"group:666": 71, "555": 3},
         since_ms=1_000_000,
+        started_ms=2_000_000,
     )
 
-    def group_dialog(entity):
-        return SimpleNamespace(entity=entity, name=entity.title, is_user=False, message=max(messages[entity.id], key=lambda m: m.id))
-
     for entity in (new_group, known_group):
-        asyncio.run(collector.collect_group(client, group_dialog(entity), entity))
+        asyncio.run(collector.collect(client, ledger_dialog(entity, messages[entity.id]), entity))
 
     assert [
         (r["conversation_type"], r["conversation_id"], r["conversation_name"], r["message_id"], r["from_me"], r["text"], r["reply_to_message_id"])
@@ -911,8 +928,91 @@ def test_group_ledger_records_only_the_users_own_messages_since_the_group_cursor
     assert client.requests == []
 
     client.searches.clear()
-    asyncio.run(collector.collect_group(client, group_dialog(new_group), new_group))
+    asyncio.run(collector.collect(client, ledger_dialog(new_group, messages[555]), new_group))
     assert client.searches == []
+
+
+def test_ledger_records_text_edits_made_since_the_last_run(tmp_path) -> None:
+    alice = telegram_notifs_to_notes.User(id=111, first_name="Alice")
+    group = SimpleNamespace(id=111, title="Trip group")
+    state_path = tmp_path / "ledger-state.json"
+    last_run_s = 1_000_000
+    edit_limit_s = int(telegram_notifs_to_notes.TELEGRAM_EDIT_TIME_LIMIT.total_seconds())
+
+    def pull(now_s, dm_messages, group_messages):
+        client = LedgerClient({111: dm_messages})
+        group_client = LedgerClient({111: group_messages})
+        collector = telegram_notifs_to_notes.load_dm_ledger_collector(
+            state_path, datetime.fromtimestamp(now_s, tz=timezone.utc)
+        )
+        asyncio.run(collector.collect(client, ledger_dialog(alice, dm_messages), alice))
+        asyncio.run(collector.collect(group_client, ledger_dialog(group, group_messages), group))
+        telegram_notifs_to_notes.save_dm_ledger(state_path, collector)
+        new_records = [
+            (r["conversation_type"], r["message_id"], r["timestamp_ms"] // 1000, r["text"], r["edited"])
+            for r in collector.records
+        ]
+        return new_records, client.requests + group_client.searches
+
+    too_old_s = last_run_s - edit_limit_s - 60
+    sent_s = last_run_s - edit_limit_s + 60
+    dm_messages = [
+        ledger_message(9, too_old_s),
+        ledger_message(10, sent_s, out=True, text="an idea"),
+        ledger_message(11, sent_s + 60),
+        ledger_message(12, sent_s + 120, text="typo fixed before the first pull", edited_s=sent_s + 130),
+    ]
+    group_messages = [
+        ledger_message(20, sent_s, out=True, text="answer"),
+        ledger_message(21, sent_s + 60),
+    ]
+    first_records, _requests = pull(last_run_s, dm_messages, group_messages)
+    assert [(kind, message_id, edited) for kind, message_id, _sent, _text, edited in first_records] == [
+        ("dm", "9", False),
+        ("dm", "10", False),
+        ("dm", "11", False),
+        ("dm", "12", True),
+        ("group", "20", False),
+    ]
+
+    # The computer was off for five days; the edits were made in the meantime.
+    dm_messages = [
+        dm_messages[0],
+        ledger_message(10, sent_s, out=True, text="an idea https://example.com", edited_s=last_run_s + 30),
+        # A reaction sets edit_date but changes nothing the ledger holds.
+        ledger_message(11, sent_s + 60, edited_s=last_run_s + 30, edit_hide=True),
+        dm_messages[3],
+    ]
+    group_messages = [
+        ledger_message(20, sent_s, out=True, text="better answer", edited_s=last_run_s + 30),
+        ledger_message(21, sent_s + 60, text="someone else's edit", edited_s=last_run_s + 30),
+    ]
+    next_run_s = last_run_s + 5 * 24 * 3600
+    edit_records, requests = pull(next_run_s, dm_messages, group_messages)
+    assert edit_records == [
+        ("dm", "10", sent_s, "an idea https://example.com", True),
+        ("group", "20", sent_s, "better answer", True),
+    ]
+    # Only messages Telegram still let people edit after the last run are re-read.
+    assert requests == [(111, 9), (111, 19, "me")]
+
+    # Nothing can have been edited since that run, so the chats cost no request.
+    assert pull(next_run_s + 900, dm_messages, group_messages) == ([], [])
+
+
+def test_unchanged_editable_messages_are_not_recorded_again(tmp_path) -> None:
+    alice = telegram_notifs_to_notes.User(id=111, first_name="Alice")
+    messages = [ledger_message(10, 1_000, text="first"), ledger_message(11, 1_100, text="edited once", edited_s=1_150)]
+    state_path = tmp_path / "ledger-state.json"
+    recorded = []
+    for now_s in (1_200, 2_100, 3_000):
+        collector = telegram_notifs_to_notes.load_dm_ledger_collector(
+            state_path, datetime.fromtimestamp(now_s, tz=timezone.utc)
+        )
+        asyncio.run(collector.collect(LedgerClient({111: messages}), ledger_dialog(alice, messages), alice))
+        telegram_notifs_to_notes.save_dm_ledger(state_path, collector)
+        recorded.append([record["message_id"] for record in collector.records])
+    assert recorded == [["10", "11"], [], []]
 
 
 def test_group_can_notify_covers_small_groups_and_groups_with_mentions() -> None:
@@ -934,7 +1034,9 @@ def test_group_can_notify_covers_small_groups_and_groups_with_mentions() -> None
 def test_save_dm_ledger_appends_records_then_saves_cursors(tmp_path, private_dm_ledger_dir) -> None:
     state_path = tmp_path / "ledger-state.json"
     collector = telegram_notifs_to_notes.load_dm_ledger_collector(state_path, datetime.now(tz=timezone.utc))
-    collector.records.append({"conversation_id": "111", "message_id": "10"})
+    collector.records.append(
+        {"conversation_id": "111", "message_id": "10", "timestamp_ms": 1_000, "text": "hi"}
+    )
     collector.latest_message_ids["111"] = 12
 
     telegram_notifs_to_notes.save_dm_ledger(state_path, collector)
@@ -955,14 +1057,10 @@ def test_collect_notifications_feeds_dms_and_notifying_groups_to_the_ledger() ->
     state = telegram_notifs_to_notes.empty_state()
     state["mention"][777] = telegram_notifs_to_notes.MessageCursor(chat_id=777, sender_id=9, timestamp_ms=1, message_id=1)
     seen = []
-    groups_seen = []
 
     class Collector:
         async def collect(self, _client, dialog, entity):
             seen.append(entity.id)
-
-        async def collect_group(self, _client, dialog, entity):
-            groups_seen.append(entity.id)
 
     class FakeClient:
         async def iter_dialogs(self):
@@ -979,8 +1077,7 @@ def test_collect_notifications_feeds_dms_and_notifying_groups_to_the_ledger() ->
         asyncio.run(telegram_notifs_to_notes.collect_notifications(FakeClient(), state, Collector()))
     finally:
         telegram_notifs_to_notes.resolve_dialog_url = original
-    assert seen == [111]
-    assert groups_seen == [777]
+    assert seen == [111, 777]
 
 
 def test_collect_notifications_skips_bot_dms() -> None:

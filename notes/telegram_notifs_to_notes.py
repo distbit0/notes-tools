@@ -46,11 +46,13 @@ TELEGRAM_AUTH_COMMAND = (
 NOTES_FILE = Path.home() / "notes/inbox-index.md"
 LOG_PATH = Path(__file__).with_name("telegram-notifs.log")
 STATE_PATH = Path.home() / ".local/state/telegram-notifs-state.json"
-# Newest message id (service messages included) recorded per DM chat in the
-# ledger, and newest message id looked past per group chat.
+# When the last completed run started, and the newest message id (service
+# messages included) looked past per chat.
 DM_LEDGER_STATE_PATH = Path.home() / ".local/state/telegram-dm-ledger-state.json"
-# A DM chat with no ledger entry yet is recorded from this far back.
+# A chat with no ledger entry yet is recorded from this far back.
 DM_LEDGER_INITIAL_LOOKBACK = timedelta(days=7)
+# Telegram lets people edit a message for 48 hours after sending it.
+TELEGRAM_EDIT_TIME_LIMIT = timedelta(hours=48)
 # Group chats' cursors in that state file, keyed apart from DM chats.
 GROUP_LEDGER_KEY_PREFIX = "group:"
 SMALL_GROUP_MAX_PARTICIPANTS = 15
@@ -630,93 +632,90 @@ def build_notification(
     )
 
 
+def message_was_edited(message: Message) -> bool:
+    # Telegram also sets edit_date, with edit_hide, for changes that are not
+    # edits by the sender, such as reactions.
+    return message.edit_date is not None and not message.edit_hide
+
+
 @dataclass
 class DmLedgerCollector:
     """Collects records for dm_ledger: both sides of each non-bot DM chat, read
-    or unread, and the user's own messages in the groups that can notify."""
+    or unread, and the user's own messages in the groups that can notify.
+
+    A message whose text was edited since it was recorded is recorded again."""
 
     latest_message_ids: dict[str, int]
     since_ms: int
+    started_ms: int
+    # Per (conversation type, id), the recorded text of each message that may
+    # have been edited since the last run.
+    editable_texts: dict[tuple[str, str], dict[int, str | None]] = field(
+        default_factory=dict
+    )
     records: list[dict[str, Any]] = field(default_factory=list)
-
-    async def collect_group(
-        self, client: TelegramClient, dialog: Any, entity: Any
-    ) -> None:
-        conversation_id = str(dialog_entity_id(entity))
-        # Group ids are cursor keys of their own: Telegram does not keep user
-        # and chat ids apart.
-        cursor_key = f"{GROUP_LEDGER_KEY_PREFIX}{conversation_id}"
-        latest_id = self.latest_message_ids.get(cursor_key)
-        top_message = dialog.message
-        if top_message is None or (latest_id is not None and top_message.id <= latest_id):
-            return
-        conversation_name = display_name(entity, dialog.name)
-        new_records = []
-        # A server-side search for the user's own messages: one request per
-        # group with new activity, however busy the group is.
-        async for message in client.iter_messages(
-            entity, min_id=latest_id or 0, from_user="me"
-        ):
-            timestamp_ms, message_id = message_sort_key(message)
-            if latest_id is None and timestamp_ms < self.since_ms:
-                break
-            if isinstance(message, MessageService) or not message.out:
-                continue
-            reply_id = getattr(message, "reply_to_msg_id", None)
-            new_records.append(
-                dm_ledger.ledger_record(
-                    conversation_type="group",
-                    conversation_id=conversation_id,
-                    conversation_name=conversation_name,
-                    message_id=str(message_id),
-                    timestamp_ms=timestamp_ms,
-                    from_me=True,
-                    sender_name="me",
-                    text=raw_message_text(message),
-                    reply_to_message_id=str(reply_id) if isinstance(reply_id, int) else None,
-                )
-            )
-        self.latest_message_ids[cursor_key] = max(
-            [top_message.id, *(int(record["message_id"]) for record in new_records)]
-        )
-        self.records.extend(reversed(new_records))
 
     async def collect(self, client: TelegramClient, dialog: Any, entity: Any) -> None:
         if getattr(entity, "bot", False):
             return
+        conversation_type = "dm" if dialog.is_user else "group"
         conversation_id = str(dialog_entity_id(entity))
-        latest_id = self.latest_message_ids.get(conversation_id)
+        # Group ids are cursor keys of their own: Telegram does not keep user
+        # and chat ids apart.
+        cursor_key = (
+            conversation_id
+            if dialog.is_user
+            else f"{GROUP_LEDGER_KEY_PREFIX}{conversation_id}"
+        )
+        latest_id = self.latest_message_ids.get(cursor_key)
+        editable_texts = self.editable_texts.get((conversation_type, conversation_id), {})
         top_message = dialog.message
-        # The dialog list already carries each chat's newest message, so idle
-        # chats cost no request.
-        if top_message is None or (latest_id is not None and top_message.id <= latest_id):
+        if top_message is None:
             return
-        if latest_id is None and message_sort_key(top_message)[0] < self.since_ms:
+        # The dialog list already carries each chat's newest message, so a chat
+        # with nothing new and nothing editable costs no request.
+        if latest_id is None:
+            has_new_messages = message_sort_key(top_message)[0] >= self.since_ms
+        else:
+            has_new_messages = top_message.id > latest_id
+        if not has_new_messages and not editable_texts:
             return
+
         conversation_name = display_name(entity, dialog.name)
+        newest_id = max(top_message.id, latest_id or 0)
         new_records = []
-        async for message in client.iter_messages(entity, min_id=latest_id or 0):
+        # In a group, a server-side search for the user's own messages: one
+        # request however busy the group is.
+        async for message in client.iter_messages(
+            entity,
+            min_id=min([latest_id or 0, *(message_id - 1 for message_id in editable_texts)]),
+            from_user=None if dialog.is_user else "me",
+        ):
             timestamp_ms, message_id = message_sort_key(message)
             if latest_id is None and timestamp_ms < self.since_ms:
                 break
-            self.latest_message_ids[conversation_id] = max(
-                message_id, self.latest_message_ids.get(conversation_id, 0)
-            )
-            if isinstance(message, MessageService):
+            newest_id = max(newest_id, message_id)
+            if isinstance(message, MessageService) or not (dialog.is_user or message.out):
+                continue
+            text = raw_message_text(message)
+            if message_id in editable_texts and editable_texts[message_id] == text:
                 continue
             reply_id = getattr(message, "reply_to_msg_id", None)
             new_records.append(
                 dm_ledger.ledger_record(
+                    conversation_type=conversation_type,
                     conversation_id=conversation_id,
                     conversation_name=conversation_name,
                     message_id=str(message_id),
                     timestamp_ms=timestamp_ms,
                     from_me=bool(message.out),
                     sender_name="me" if message.out else conversation_name,
-                    text=raw_message_text(message),
+                    text=text,
                     reply_to_message_id=str(reply_id) if isinstance(reply_id, int) else None,
+                    edited=message_was_edited(message),
                 )
             )
+        self.latest_message_ids[cursor_key] = newest_id
         self.records.extend(reversed(new_records))
 
 
@@ -739,16 +738,38 @@ def group_can_notify(
 
 
 def load_dm_ledger_collector(path: Path, now: datetime) -> DmLedgerCollector:
-    latest_message_ids = (
-        json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    now_ms = int(now.timestamp() * 1000)
+    state = (
+        json.loads(path.read_text(encoding="utf-8"))
+        if path.exists()
+        else {"last_run_started_ms": now_ms, "latest_message_ids": {}}
     )
-    if not isinstance(latest_message_ids, dict) or not all(
-        isinstance(value, int) for value in latest_message_ids.values()
+    latest_message_ids = state.get("latest_message_ids")
+    last_run_started_ms = state.get("last_run_started_ms")
+    if (
+        not isinstance(last_run_started_ms, int)
+        or not isinstance(latest_message_ids, dict)
+        or not all(isinstance(value, int) for value in latest_message_ids.values())
     ):
         raise RuntimeError(f"Invalid Telegram DM ledger state: {path}")
+
+    # Counted from the last run, not from now, so edits made while the computer
+    # was off are still found.
+    editable_since_ms = last_run_started_ms - int(
+        TELEGRAM_EDIT_TIME_LIMIT.total_seconds() * 1000
+    )
+    editable_texts: dict[tuple[str, str], dict[int, str | None]] = {}
+    for record in dm_ledger.read_records("telegram"):
+        if record["timestamp_ms"] >= editable_since_ms:
+            # Records written before 10 Dec 2026 lack conversation_type and are all DMs.
+            conversation = (record.get("conversation_type", "dm"), record["conversation_id"])
+            editable_texts.setdefault(conversation, {})[int(record["message_id"])] = record["text"]
+
     return DmLedgerCollector(
         latest_message_ids=latest_message_ids,
-        since_ms=int((now - DM_LEDGER_INITIAL_LOOKBACK).timestamp() * 1000),
+        since_ms=now_ms - int(DM_LEDGER_INITIAL_LOOKBACK.total_seconds() * 1000),
+        started_ms=now_ms,
+        editable_texts=editable_texts,
     )
 
 
@@ -756,10 +777,11 @@ def save_dm_ledger(path: Path, collector: DmLedgerCollector) -> None:
     # Appending first means a crash before the state write only repeats records.
     dm_ledger.append_records("telegram", collector.records)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
-        json.dumps(collector.latest_message_ids, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
-    )
+    state = {
+        "last_run_started_ms": collector.started_ms,
+        "latest_message_ids": collector.latest_message_ids,
+    }
+    path.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
 async def collect_notifications(
@@ -842,7 +864,7 @@ async def collect_notifications(
         if dm_ledger_collector is not None and group_can_notify(
             dialog, chat_id, message_kind, unread_mentions_count, state
         ):
-            await dm_ledger_collector.collect_group(client, dialog, entity)
+            await dm_ledger_collector.collect(client, dialog, entity)
 
         mention_cursor = state["mention"].get(chat_id)
 

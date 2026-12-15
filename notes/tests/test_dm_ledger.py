@@ -34,10 +34,12 @@ def test_append_records_drops_a_partial_last_line(private_dm_ledger_dir) -> None
     with path.open("a", encoding="utf-8") as handle:
         handle.write('{"source": "signal", "conversation_id"')
 
+    assert [line["message_id"] for line in dm_ledger.read_records("signal")] == ["1"]
+
     dm_ledger.append_records("signal", [record("2")])
 
-    lines = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
-    assert [line["message_id"] for line in lines] == ["1", "2"]
+    assert [line["message_id"] for line in dm_ledger.read_records("signal")] == ["1", "2"]
+    assert dm_ledger.read_records("telegram") == []
 
 
 def test_records_say_whether_they_cover_a_dm_or_a_group() -> None:
