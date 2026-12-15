@@ -508,6 +508,12 @@ def test_slack_search_day_starts_a_day_before_the_window() -> None:
     assert queries == [f"from:<@{SELF_ID}> after:2026-12-03"]
 
 
+class FixedDatetime(datetime):
+    @classmethod
+    def now(cls, tz=None):
+        return NOW.astimezone(tz)
+
+
 class FakeSession:
     def __init__(self, fake: FakeSlack) -> None:
         self.call = fake
@@ -522,6 +528,7 @@ def test_run_appends_inbox_line_and_message_note(tmp_path: Path, monkeypatch: py
     )
     desktop_notifications: list[dict[str, Any]] = []
     monkeypatch.setenv(slack.SLACK_WORKSPACE_DOMAIN_ENV, DOMAIN)
+    monkeypatch.setattr(slack, "datetime", FixedDatetime)
     monkeypatch.setattr(slack, "NOTES_FILE", notes_file)
     monkeypatch.setattr(slack, "LOG_PATH", tmp_path / "slack.log")
     monkeypatch.setattr(slack, "STATE_PATH", tmp_path / "state.json")
