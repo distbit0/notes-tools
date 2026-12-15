@@ -981,3 +981,31 @@ def test_collect_notifications_feeds_dms_and_notifying_groups_to_the_ledger() ->
         telegram_notifs_to_notes.resolve_dialog_url = original
     assert seen == [111]
     assert groups_seen == [777]
+
+
+def test_collect_notifications_skips_bot_dms() -> None:
+    bot = telegram_notifs_to_notes.User(id=333, first_name="Claude sessions", bot=True)
+    dialogs = [
+        SimpleNamespace(entity=bot, name="Claude sessions", is_user=True, unread_count=2, unread_mentions_count=0, unread_mark=False),
+    ]
+    state = telegram_notifs_to_notes.empty_state()
+    fetched = []
+
+    class FakeClient:
+        async def iter_dialogs(self):
+            for dialog in dialogs:
+                yield dialog
+
+        async def iter_messages(self, *args, **_kwargs):
+            fetched.append(args)
+            for message in ():
+                yield message
+
+    original = telegram_notifs_to_notes.resolve_dialog_url
+    telegram_notifs_to_notes.resolve_dialog_url = resolve_dialog_url_stub
+    try:
+        asyncio.run(telegram_notifs_to_notes.collect_notifications(FakeClient(), state, None))
+    finally:
+        telegram_notifs_to_notes.resolve_dialog_url = original
+    assert fetched == []
+    assert state["dm"] == {}

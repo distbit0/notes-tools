@@ -786,7 +786,10 @@ async def collect_notifications(
 
         message_kind = None
         if dialog.is_user:
-            message_kind = "dm"
+            # Bot chats never notify. The Claude session bridge's bot forwards every
+            # finished turn, so its messages would loop back into the inbox.
+            if not getattr(entity, "bot", False):
+                message_kind = "dm"
         elif is_small_unmuted_group(dialog, entity):
             message_kind = "group"
 
