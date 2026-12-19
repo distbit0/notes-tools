@@ -202,7 +202,9 @@ def read_envelopes(paths: Iterable[Path]) -> list[dict[str, Any]]:
     envelopes: list[dict[str, Any]] = []
     for path in paths:
         for line_number, line in enumerate(
-            path.read_text(encoding="utf-8").splitlines(), start=1
+            # Split on "\n" only: str.splitlines() also breaks on U+2028 and
+            # similar characters, which can appear unescaped inside message text.
+            path.read_text(encoding="utf-8").split("\n"), start=1
         ):
             if not line.strip():
                 continue
