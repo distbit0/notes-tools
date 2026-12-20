@@ -1,5 +1,10 @@
 import datetime
+import json
+import threading
 from pathlib import Path
+
+import pytest
+import requests
 
 import blog_import as bi
 
@@ -257,3 +262,62 @@ def test_listed_feed_is_matched_by_feed_not_by_its_website(tmp_path):
     client = StubClient(followed)
     report = bi.run(config, client, dry_run=False, discover=stub_discover(discoveries))
     assert client.subscribed == ["https://feeds.megaphone.fm/history102"] and not report.already_followed
+
+
+UNKNOWN_FUNCTION_ANSWER = {"xjxobj": [{"cmd": "dbg", "data": "Invalid function request received; no request processor found with this name."}]}
+
+
+class StubInoreader:
+    """Inoreader's web app: what its xajax calls answer, and whether its pages accept the session."""
+
+    def __init__(self, signed_in: bool, xajax_answer: dict, page_status: int = 200):
+        self.signed_in = signed_in
+        self.xajax_answer = xajax_answer
+        self.page_status = page_status
+
+    def post(self, url: str, **kwargs) -> requests.Response:
+        return self._response(200, json.dumps(self.xajax_answer))
+
+    def get(self, url: str, **kwargs) -> requests.Response:
+        if self.signed_in:
+            return self._response(self.page_status, "<html></html>")
+        return self._response(302, "", {"Location": "/login?sendback=%2Fsearch%2Ffeeds"})
+
+    @staticmethod
+    def _response(status: int, body: str, headers: dict[str, str] | None = None) -> requests.Response:
+        response = requests.Response()
+        response.status_code = status
+        response._content = body.encode()
+        response.headers.update(headers or {})
+        return response
+
+
+def web_app(inoreader: StubInoreader) -> bi.InoreaderWeb:
+    web = object.__new__(bi.InoreaderWeb)
+    web.http = inoreader
+    web.limit = threading.Semaphore(1)
+    return web
+
+
+def search_failure(inoreader: StubInoreader) -> str:
+    with pytest.raises(bi.WebFeedError) as failure:
+        web_app(inoreader).search_feeds("https://www.inoreader.com/blog/")
+    return failure.value.reason
+
+
+def test_a_refused_web_call_tells_a_sign_out_from_an_inoreader_change():
+    """Inoreader gives both the same answer, so only the sign-in check can tell them apart."""
+    signed_out = search_failure(StubInoreader(signed_in=False, xajax_answer=UNKNOWN_FUNCTION_ANSWER))
+    changed = search_failure(StubInoreader(signed_in=True, xajax_answer=UNKNOWN_FUNCTION_ANSWER))
+    assert signed_out == bi.SIGNED_OUT_REASON
+    assert changed != bi.SIGNED_OUT_REASON and UNKNOWN_FUNCTION_ANSWER["xjxobj"][0]["data"] in changed
+
+
+def test_a_search_answer_without_results_is_an_inoreader_change_when_signed_in():
+    answer = {"xjxobj": [{"cmd": "as", "id": "renamed_content", "data": "<div></div>"}]}
+    assert search_failure(StubInoreader(signed_in=True, xajax_answer=answer)) != bi.SIGNED_OUT_REASON
+
+
+def test_an_inoreader_outage_is_not_reported_as_a_sign_out_or_a_change():
+    outage = search_failure(StubInoreader(signed_in=True, xajax_answer=UNKNOWN_FUNCTION_ANSWER, page_status=503))
+    assert "HTTP 503" in outage

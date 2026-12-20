@@ -30,7 +30,7 @@ New subscriptions go into the Inoreader folder named by `folder` in `config.json
   ```
 
 - `uv run --env-file .env python src/blog_import.py authorize`, then press Authorize in a browser signed in to Inoreader. This token has read and write scope and lives in `~/.local/state/inoreader-blog-import/inoreader-oauth.json`, separate from Germane's read-only token.
-- Inoreader's feed search and web feeds use the Inoreader session in Brave's cookies. If Brave is signed out of Inoreader, the run still subscribes to feeds found on sites, leaves feedless sites waiting, and exits with status 2.
+- Inoreader's feed search and web feeds use the Inoreader session in Brave's cookies. If they can't be used, the run still subscribes to feeds found on sites, leaves feedless sites waiting, and exits with status 2. Its message says whether Brave is signed out, Inoreader can't be reached, or Inoreader changed the web app's calls.
 - Install the timer: `systemctl --user link ~/dev/notes-tools/inoreader_blog_import/systemd/inoreader-blog-import.{service,timer} && systemctl --user enable --now inoreader-blog-import.timer`.
 
 ## Tests

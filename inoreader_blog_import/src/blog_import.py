@@ -11,8 +11,9 @@ for `transient_failure_days`. Inoreader allows about 100 subscription writes a d
 reaches that limit leaves the remaining lines for the next run.
 
 Inoreader's API can neither search for feeds nor make web feeds, so those two steps use Inoreader's
-web app, signed in through Brave's cookies. Without that sign-in the run still subscribes to feeds it
-finds on sites, leaves feedless sites waiting, and exits with status 2.
+web app, signed in through Brave's cookies. Without them the run still subscribes to feeds it finds on
+sites, leaves feedless sites waiting, and exits with status 2, saying whether Brave is signed out or
+Inoreader changed its web app.
 """
 
 from __future__ import annotations
@@ -55,6 +56,7 @@ BRAVE_COOKIES_PATH = Path.home() / ".config/BraveSoftware/Brave-Browser/Default/
 INOREADER_WEB_CONCURRENCY = 3
 INOREADER_SEARCH_FEED = re.compile(r"add_subscription\('((?:[^'\\]|\\.)*)'")
 WEB_FEED_MIN_POSTS = 3
+SIGNED_OUT_REASON = f"Brave is signed out of Inoreader; sign in at {INOREADER_BASE_URL}/login in Brave"
 APPLE_PODCAST_ID = re.compile(r"/id(\d+)")
 # Hosts that carry many unrelated sites, keyed by how many path segments name one site there.
 SHARED_HOST_PATH_SEGMENTS = {
@@ -676,7 +678,9 @@ class WebFeed:
 class InoreaderWeb:
     """Inoreader's web app, signed in with Brave's cookies, for the two things its API lacks: the feed
     search behind "Add feed" and the web feed builder. Both are the web app's own undocumented calls
-    (xajax functions and /webfeeder/api), so a change on Inoreader's side shows up as failures here."""
+    (xajax functions and /webfeeder/api), so a change on Inoreader's side shows up as failures here.
+    Inoreader refuses a signed-out call exactly as it refuses a function that doesn't exist, so a refused
+    call is explained by checking the sign-in separately."""
 
     def __init__(self, cookie_file: Path = BRAVE_COOKIES_PATH):
         try:
@@ -688,16 +692,44 @@ class InoreaderWeb:
         self.http.cookies.update(jar)
         self.http.headers.update({"User-Agent": USER_AGENT, "Origin": INOREADER_BASE_URL, "Referer": f"{INOREADER_BASE_URL}/search/feeds"})
         self.limit = threading.Semaphore(INOREADER_WEB_CONCURRENCY)
-        self.search_feeds("https://www.inoreader.com/blog/")  # fails here when Brave is signed out
+        self.search_feeds("https://www.inoreader.com/blog/")  # fails here when the web app can't be used
+
+    def _signed_in(self) -> bool:
+        """Whether Inoreader accepts Brave's session: signed out, the app's pages redirect to /login (the
+        home page doesn't: it answers 200 either way)."""
+        try:
+            response = self.http.get(f"{INOREADER_BASE_URL}/search/feeds", allow_redirects=False, timeout=60)
+        except requests.RequestException as error:
+            raise WebFeedError(f"Inoreader's web app could not be reached ({type(error).__name__})", transient=True) from error
+        if response.is_redirect and urllib.parse.urlsplit(response.headers["Location"]).path == "/login":
+            return False
+        if response.status_code != 200:
+            raise WebFeedError(f"Inoreader's web app is not working (HTTP {response.status_code} for its feed search page)", transient=True)
+        return True
+
+    def _refusal(self, call: str, answer: str) -> WebFeedError:
+        """Why a web app call gave no usable answer: Brave is signed out, or Inoreader changed the call."""
+        if not self._signed_in():
+            return WebFeedError(SIGNED_OUT_REASON, transient=True)
+        return WebFeedError(f"Brave is signed in to Inoreader, but {call} no longer answers as expected, so Inoreader has probably "
+                            f"changed its web app and InoreaderWeb in blog_import.py needs updating (answer: {answer[:200]})", transient=True)
 
     def _xajax(self, function: str, argument: dict[str, Any], timeout: int = 60) -> list[dict[str, Any]]:
         body = {"xjxfun": function, "xjxr": str(int(time.time() * 1000)), "xjxargs[]": json.dumps(argument)}
         with self.limit:
             try:
                 response = self.http.post(f"{INOREADER_BASE_URL}/?xjxfun={function}", data=body, timeout=timeout)
-                commands = response.json()["xjxobj"]
-            except (requests.RequestException, ValueError, KeyError) as error:
-                raise WebFeedError(f"Inoreader's web app did not answer {function} ({type(error).__name__}); is Brave signed in to Inoreader?", transient=True) from error
+            except requests.RequestException as error:
+                raise WebFeedError(f"Inoreader's web app could not be reached ({type(error).__name__})", transient=True) from error
+        if response.status_code >= 500:
+            raise WebFeedError(f"Inoreader's web app is not working (HTTP {response.status_code} for {function})", transient=True)
+        try:
+            commands = response.json()["xjxobj"]
+        except (ValueError, KeyError, TypeError):
+            commands = None
+        # A call refused for either reason gets only debug messages back.
+        if not isinstance(commands, list) or all(command.get("cmd") == "dbg" for command in commands):
+            raise self._refusal(function, response.text)
         return commands
 
     def search_feeds(self, url: str) -> list[str]:
@@ -709,7 +741,7 @@ class InoreaderWeb:
         })
         results = next((command.get("data") for command in commands if command.get("cmd") == "as" and command.get("id") == "search_content"), None)
         if not isinstance(results, str):
-            raise WebFeedError("Inoreader's feed search returned no results page; is Brave signed in to Inoreader?", transient=True)
+            raise self._refusal("build_searcher_content", json.dumps(commands))
         return list(dict.fromkeys(match.replace("\\/", "/").replace("\\", "") for match in INOREADER_SEARCH_FEED.findall(results)))
 
     def create_web_feed(self, url: str) -> WebFeed:
@@ -722,7 +754,8 @@ class InoreaderWeb:
             except (requests.RequestException, ValueError) as error:
                 raise WebFeedError(f"Inoreader's web feed builder failed ({type(error).__name__})", transient=True) from error
         if groups is None:
-            raise WebFeedError(f"Inoreader's web feed builder failed (HTTP {response.status_code})", transient=True)
+            reason = f"Inoreader's web feed builder failed (HTTP {response.status_code})" if self._signed_in() else SIGNED_OUT_REASON
+            raise WebFeedError(reason, transient=True)
 
         def looks_like_posts(group: dict[str, Any]) -> bool:
             features = (group.get("detect") or {}).get("features") or {}
