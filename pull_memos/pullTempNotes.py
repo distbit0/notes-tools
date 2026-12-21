@@ -364,8 +364,10 @@ def build_keep_sync_plan(keep, capture_ledger):
     url_actions = []
     saved_texts = {}
 
+    # Notes the user keeps in Keep on purpose (phone widgets, running lists).
+    kept_note_titles = load_config()["keepNotesNeverImportedTitles"]
     for gnote in gnotes:
-        isWatchNote = gnote.title in ["Questions", "Statements", "Notes"]
+        isWatchNote = gnote.title in kept_note_titles
         isEmpty = (gnote.text + gnote.title).strip() == ""
         if isEmpty or isWatchNote or gnote.id in capture_ledger:
             continue

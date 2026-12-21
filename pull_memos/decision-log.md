@@ -14,6 +14,7 @@
 - If the saved text has left the file, the edit is appended rather than dropped, so an edited note can reappear after triage. An edit goes to the file its current text routes to, so adding a prefix after capture leaves the old text in the inbox. Edits never re-run Lineate.
 - The quiet check reads `timestamps.updated`: it is never older than `edited` and never missing. The text-child `ListItem` timestamps are placeholders and cannot date an edit.
 - `authenticate_keep` is the only pull, so it runs after audio. Pulling first left a 102s median and 268s maximum gap between snapshot and commit across a 15-day log, and edits in that gap were trashed unsaved.
+- Notes titled in `keepNotesNeverImportedTitles` are never imported or trashed, because the user keeps them in Keep on purpose (for example "Calls and replies", a list note shown as a phone widget, added 22 Dec 2026). A kept note that becomes blank is still trashed.
 
 ## Long recordings
 

@@ -26,7 +26,10 @@ def isolated_script_state(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> No
     monkeypatch.setattr(
         pullTempNotes,
         "load_config",
-        lambda: {"keepNoteQuietPeriodSeconds": KEEP_QUIET_PERIOD_SECONDS},
+        lambda: {
+            "keepNoteQuietPeriodSeconds": KEEP_QUIET_PERIOD_SECONDS,
+            "keepNotesNeverImportedTitles": ["Calls and replies"],
+        },
     )
     monkeypatch.setattr(
         pullTempNotes,
@@ -721,6 +724,16 @@ def test_sync_keep_notes_trashes_notes_only_after_quiet_period(
     run_keep_sync(FakeKeep([], [note]), notes_dir)
 
     assert note.trashed is should_trash
+
+
+def test_build_keep_sync_plan_skips_notes_with_kept_titles() -> None:
+    kept_note = FakeKeepNote("su - call", "Calls and replies", note_id="kept")
+    keep = type("Keep", (), {"find": lambda self, **kwargs: [kept_note]})()
+
+    keep_plan = pullTempNotes.build_keep_sync_plan(keep, {})
+
+    assert keep_plan.temp_text == ""
+    assert keep_plan.saved_texts == {}
 
 
 def test_build_keep_sync_plan_routes_ii_url_only_notes_to_infolio() -> None:
