@@ -15,6 +15,7 @@
 - The quiet check reads `timestamps.updated`: it is never older than `edited` and never missing. The text-child `ListItem` timestamps are placeholders and cannot date an edit.
 - `authenticate_keep` is the only pull, so it runs after audio. Pulling first left a 102s median and 268s maximum gap between snapshot and commit across a 15-day log, and edits in that gap were trashed unsaved.
 - Notes titled in `keepNotesNeverImportedTitles` are never imported or trashed, because the user keeps them in Keep on purpose (for example "Calls and replies", a list note shown as a phone widget, added 22 Dec 2026). A kept note that becomes blank is still trashed.
+- Inbox triage rewrites the "Calls and replies" list every run with `calls_list.py` (user, 22 Dec 2026: Q10). The user ticks, adds and deletes lines on the phone, so `write` records what triage last wrote in `~/.local/share/notes-tools/calls-list-last-written.json` and `read` reports ticked lines and the lines the user added or deleted since; triage treats a ticked or deleted line as done and keeps a line the user added. `write` gives explicit sort values because gkeepapi otherwise orders new items randomly.
 
 ## Long recordings
 
