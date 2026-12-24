@@ -4,6 +4,7 @@ from pathlib import Path
 import sys
 from unittest.mock import Mock
 
+import browser_cookie3
 import pytest
 import requests
 
@@ -297,6 +298,36 @@ def test_lesswrong_client_uses_current_streaming_graphql_contract() -> None:
             "variables": variables,
         }
     ]
+
+
+# What browser_cookie3 raised on 2026-12-18 and 2026-12-24 when gnome-keyring
+# dropped the lookup of Brave's cookie key.
+LOST_KEYRING_LOOKUP = "Unable to get key for cookie decryption"
+
+
+@pytest.mark.parametrize("lost_lookups", [1, social_notif_common.COOKIE_READ_ATTEMPTS])
+def test_lost_keyring_lookup_is_retried_and_a_lasting_one_still_fails(
+    monkeypatch, lost_lookups
+):
+    cookie_jar = []
+    reads = []
+
+    def read_brave_cookies(cookie_file, domain_name):
+        reads.append(domain_name)
+        if len(reads) <= lost_lookups:
+            raise browser_cookie3.BrowserCookieError(LOST_KEYRING_LOOKUP)
+        return cookie_jar
+
+    monkeypatch.setattr(browser_cookie3, "brave", read_brave_cookies)
+    monkeypatch.setattr(social_notif_common.time, "sleep", lambda seconds: None)
+
+    if lost_lookups < social_notif_common.COOKIE_READ_ATTEMPTS:
+        assert social_notif_common.read_brave_cookie_jar("x.com") is cookie_jar
+        assert len(reads) == lost_lookups + 1
+    else:
+        with pytest.raises(browser_cookie3.BrowserCookieError):
+            social_notif_common.read_brave_cookie_jar("x.com")
+        assert len(reads) == social_notif_common.COOKIE_READ_ATTEMPTS
 
 
 # Brave's real expiry for the X auth_token cookie, read on 2026-11-30: 180 days

@@ -4,9 +4,11 @@ import json
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from http.cookiejar import Cookie
 from pathlib import Path
 from typing import Any, Iterable
 
+import browser_cookie3
 import requests
 from bs4 import BeautifulSoup
 from loguru import logger
@@ -36,6 +38,10 @@ STATE_BUCKETS = (
 TRANSIENT_HTTP_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
 GET_ATTEMPTS = 3
 GET_RETRY_DELAY_SECONDS = 2
+# gnome-keyring occasionally drops a lookup (its journal says "assertion 'client'
+# failed"). browser_cookie3 then falls back to a default key that decrypts nothing.
+COOKIE_READ_ATTEMPTS = 3
+COOKIE_READ_RETRY_DELAY_SECONDS = 2
 
 
 # Brave keeps no cookie longer than 180 days, whatever the site asks for, so a
@@ -200,25 +206,31 @@ def cookie_domain_matches(cookie_domain: str, hosts: Iterable[str]) -> bool:
     )
 
 
-def load_brave_cookies(hosts: tuple[str, ...]) -> BrowserCookies:
-    try:
-        import browser_cookie3
-    except ImportError as exc:
-        raise RuntimeError(
-            "browser-cookie3 is not installed; run `uv sync` in "
-            f"{Path.home() / 'dev/misc'}"
-        ) from exc
+def read_brave_cookie_jar(host: str) -> Iterable[Cookie]:
+    for attempt in range(1, COOKIE_READ_ATTEMPTS + 1):
+        try:
+            return browser_cookie3.brave(
+                cookie_file=str(BRAVE_COOKIES_PATH),
+                domain_name=host,
+            )
+        except browser_cookie3.BrowserCookieError as error:
+            if attempt == COOKIE_READ_ATTEMPTS:
+                raise
+            logger.warning(
+                f"Reading Brave's {host} cookies failed ({error}); retrying in "
+                f"{COOKIE_READ_RETRY_DELAY_SECONDS} seconds "
+                f"(attempt {attempt + 1}/{COOKIE_READ_ATTEMPTS})"
+            )
+            time.sleep(COOKIE_READ_RETRY_DELAY_SECONDS)
 
+
+def load_brave_cookies(hosts: tuple[str, ...]) -> BrowserCookies:
     if not BRAVE_COOKIES_PATH.exists():
         raise RuntimeError(f"Brave cookies database not found: {BRAVE_COOKIES_PATH}")
 
     cookie_records = {}
     for host in hosts:
-        jar = browser_cookie3.brave(
-            cookie_file=str(BRAVE_COOKIES_PATH),
-            domain_name=host,
-        )
-        for cookie in jar:
+        for cookie in read_brave_cookie_jar(host):
             if not cookie.value or not cookie_domain_matches(cookie.domain, hosts):
                 continue
             key = (cookie.domain, cookie.path, cookie.name)
